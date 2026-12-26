@@ -1,0 +1,672 @@
+﻿' ==========================================================
+' iLogic: Export Assembly + Part images (by assembly tree) to Excel
+'  Export order: Top Assembly -> its direct parts ->
+'                each sub-assembly (sub-assembly image -> its parts -> ...)
+'  - Dialog is a GRID OF SQUARE TILES: each tile is an image of an assembly / part
+'      + Part Number / file name at top-left
+'      + Checkbox at bottom-right
+'  - Image background options: White / Black ;  View angle options: ISO (4 directions), Front, Back, ...
+'  - Excel: Col A: Part Number (assembly bold, indented by level) | Col B: Image
+'  - Hide Work Plane / Axis / Point / Sketch in the image
+' Run inside an Assembly file (.iam)
+' ==========================================================
+AddReference "System.Drawing"
+AddReference "System.Windows.Forms"
+Imports System.IO
+Imports WF = System.Windows.Forms
+Imports DR = System.Drawing
+
+Sub Main()
+    Dim app As Inventor.Application = ThisApplication
+    Dim asmDoc As Inventor.Document = ThisDoc.Document
+
+    If asmDoc.DocumentType <> DocumentTypeEnum.kAssemblyDocumentObject Then
+        MessageBox.Show("Please run this rule in an Assembly file!", "Error")
+        Return
+    End If
+    Dim topName As String = asmDoc.FullDocumentName
+
+    ' ---------- Collect items by tree: Assembly -> part -> sub-assembly ... ----------
+    Dim items As New System.Collections.Generic.List(Of Inventor.Document)
+    Dim levels As New System.Collections.Generic.List(Of Integer)
+    Dim seen As New System.Collections.Generic.HashSet(Of String)
+    CollectItems(asmDoc, 0, items, levels, seen)
+
+    ' ---------- Temp folder for images ----------
+    Dim tempDir As String = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "InvPartImg_" & DateTime.Now.ToString("HHmmss"))
+    System.IO.Directory.CreateDirectory(tempDir)
+
+    ' ---------- Switch Inventor background to WHITE (bright scheme + single color), remember old to restore ----------
+    Dim oldScheme As Object = Nothing
+    Dim oldBgType As Inventor.BackgroundTypeEnum = app.ColorSchemes.BackgroundType
+    Try
+        oldScheme = app.ActiveColorScheme
+    Catch
+    End Try
+
+    ' Pick the BRIGHTEST scheme (read ScreenColor) - independent of language / scheme name
+    Dim bestScheme As Object = Nothing
+    Dim bestBright As Integer = -1
+    For Each cs As Object In app.ColorSchemes
+        Dim bright As Integer = -1
+        Try
+            Dim sc As Object = cs.ScreenColor
+            bright = CInt(sc.Red) + CInt(sc.Green) + CInt(sc.Blue)
+        Catch
+        End Try
+        Dim nm As String = ""
+        Try
+            nm = cs.Name
+        Catch
+        End Try
+        If nm = "Presentation" Then bright = bright + 1000   ' prefer Presentation if available
+        If bright > bestBright Then
+            bestBright = bright
+            bestScheme = cs
+        End If
+    Next
+
+    If bestScheme IsNot Nothing Then
+        Try
+            bestScheme.Activate()
+        Catch ex As Exception
+            MessageBox.Show("Cannot change color scheme: " & ex.Message, "Warning")
+        End Try
+        Try
+            app.ColorSchemes.BackgroundType = Inventor.BackgroundTypeEnum.kOneColorBackgroundType
+        Catch ex As Exception
+            MessageBox.Show("Cannot set single-color background: " & ex.Message, "Warning")
+        End Try
+    End If
+
+    ' ---------- Create preview images (ISO, white background, small) ----------
+    Dim previewPaths As New System.Collections.Generic.List(Of String)
+    For i As Integer = 0 To items.Count - 1
+        Try
+            app.StatusBarText = "Generating preview image " & (i + 1) & "/" & items.Count & " ..."
+        Catch
+        End Try
+        Dim pPath As String = System.IO.Path.Combine(tempDir, "prev_" & i & ".png")
+        Dim ok As Boolean = RenderDocImage(app, items(i), topName, ViewOrientationTypeEnum.kIsoTopRightViewOrientation, DR.Color.White, 220, pPath)
+        If ok Then
+            previewPaths.Add(pPath)
+        Else
+            previewPaths.Add("")
+        End If
+    Next
+    Try
+        app.StatusBarText = ""
+    Catch
+    End Try
+
+    ' ---------- Selection dialog / background / view angle ----------
+    Dim selDocs As New System.Collections.Generic.List(Of Inventor.Document)
+    Dim selLevels As New System.Collections.Generic.List(Of Integer)
+    Dim useBlack As Boolean = False
+    Dim viewType As ViewOrientationTypeEnum = ViewOrientationTypeEnum.kIsoTopRightViewOrientation
+
+    Dim accepted As Boolean = ShowOptionsDialog(items, levels, previewPaths, selDocs, selLevels, useBlack, viewType)
+    If (Not accepted) OrElse selDocs.Count = 0 Then
+        RestoreScheme(app, oldScheme, oldBgType)
+        If accepted Then MessageBox.Show("You have not selected any item.", "Notice")
+        Return
+    End If
+
+    Dim bgColor As DR.Color = DR.Color.White
+    If useBlack Then bgColor = DR.Color.Black
+
+    ' ---------- Initialize Excel ----------
+    Dim xl As Object = CreateObject("Excel.Application")
+    xl.Visible = True
+    Dim wb As Object = xl.Workbooks.Add()
+    Dim ws As Object = wb.Worksheets(1)
+    ws.Cells(1, 1).Value = "Part Number"
+    ws.Cells(1, 2).Value = "Image"
+    ws.Range("A1:B1").Font.Bold = True
+    ws.Range("A1:B1").HorizontalAlignment = -4108 'center
+    ws.Columns(1).ColumnWidth = 40
+    ws.Columns(2).ColumnWidth = 28
+
+    ' ---------- Export high-quality images in tree order ----------
+    Dim row As Integer = 2
+    For idx As Integer = 0 To selDocs.Count - 1
+        Dim doc As Inventor.Document = selDocs(idx)
+        Dim lvl As Integer = selLevels(idx)
+        Dim isAsm As Boolean = (doc.DocumentType = DocumentTypeEnum.kAssemblyDocumentObject)
+
+        Try
+            app.StatusBarText = "Exporting " & (idx + 1) & "/" & selDocs.Count & " ..."
+        Catch
+        End Try
+
+        Dim imgPath As String = System.IO.Path.Combine(tempDir, "img_" & row & ".png")
+        Dim ok As Boolean = RenderDocImage(app, doc, topName, viewType, bgColor, 400, imgPath)
+
+        ws.Cells(row, 1).Value = "'" & GetPartNo(doc)
+        ws.Cells(row, 1).VerticalAlignment = -4108
+        ws.Cells(row, 1).IndentLevel = Math.Min(lvl, 15)
+        ws.Rows(row).RowHeight = 110
+        If isAsm Then
+            ws.Cells(row, 1).Font.Bold = True
+            ws.Range(ws.Cells(row, 1), ws.Cells(row, 2)).Interior.Color = 15132390   ' light gray
+        End If
+
+        If ok AndAlso System.IO.File.Exists(imgPath) Then
+            Dim cell As Object = ws.Cells(row, 2)
+            ws.Shapes.AddPicture(imgPath, False, True, cell.Left + 3, cell.Top + 3, 104, 104)
+        End If
+
+        row += 1
+    Next
+
+    Try
+        app.StatusBarText = ""
+    Catch
+    End Try
+    RestoreScheme(app, oldScheme, oldBgType)
+    Try
+        asmDoc.Activate()
+    Catch
+    End Try
+
+    ' ---------- Save Excel file ----------
+    Dim xlPath As String = System.IO.Path.Combine(ThisDoc.Path, System.IO.Path.GetFileNameWithoutExtension(asmDoc.FullFileName) & "_PartImages.xlsx")
+    Try
+        wb.SaveAs(xlPath)
+    Catch
+    End Try
+
+    MessageBox.Show("Done! Exported " & (row - 2) & " items." & vbCrLf & xlPath, "iLogic")
+End Sub
+
+' ----------------------------------------------------------
+' Traverse assembly tree: add assembly, then its direct parts,
+' then recurse into each sub-assembly. Each file is exported once.
+' ----------------------------------------------------------
+Sub CollectItems(asmDoc As Inventor.Document, level As Integer, _
+                 items As System.Collections.Generic.List(Of Inventor.Document), _
+                 levels As System.Collections.Generic.List(Of Integer), _
+                 seen As System.Collections.Generic.HashSet(Of String))
+
+    If Not seen.Add(asmDoc.FullDocumentName) Then Return
+    items.Add(asmDoc)
+    levels.Add(level)
+
+    Dim subAsms As New System.Collections.Generic.List(Of Inventor.Document)
+    Dim occs As Object = Nothing
+    Try
+        occs = asmDoc.ComponentDefinition.Occurrences
+    Catch
+        Return
+    End Try
+
+    For Each occ As Object In occs
+        Dim d As Inventor.Document = Nothing
+        Try
+            If occ.Suppressed Then Continue For
+            d = CType(occ.Definition.Document, Inventor.Document)
+        Catch
+            d = Nothing
+        End Try
+        If d Is Nothing Then Continue For
+
+        If d.DocumentType = DocumentTypeEnum.kPartDocumentObject Then
+            If seen.Add(d.FullDocumentName) Then
+                items.Add(d)
+                levels.Add(level + 1)
+            End If
+        ElseIf d.DocumentType = DocumentTypeEnum.kAssemblyDocumentObject Then
+            subAsms.Add(d)
+        End If
+    Next
+
+    For Each sa As Inventor.Document In subAsms
+        CollectItems(sa, level + 1, items, levels, seen)
+    Next
+End Sub
+
+' ----------------------------------------------------------
+Sub RestoreScheme(app As Inventor.Application, oldScheme As Object, oldBgType As Inventor.BackgroundTypeEnum)
+    Try
+        If oldScheme IsNot Nothing Then oldScheme.Activate()
+        app.ColorSchemes.BackgroundType = oldBgType
+    Catch
+    End Try
+End Sub
+
+' ----------------------------------------------------------
+' Get Part Number; if empty, fall back to file name
+' ----------------------------------------------------------
+Function GetPartNo(doc As Inventor.Document) As String
+    Dim partNo As String = ""
+    Try
+        partNo = doc.PropertySets.Item("Design Tracking Properties").Item("Part Number").Value
+    Catch
+    End Try
+    If String.IsNullOrEmpty(partNo) Then
+        partNo = System.IO.Path.GetFileNameWithoutExtension(doc.FullDocumentName)
+    End If
+    Return partNo
+End Function
+
+' ----------------------------------------------------------
+' Hide objects (Sketches, WorkPlanes...) of compDef; remember to re-show
+' ----------------------------------------------------------
+Sub HideCollection(compDef As Object, collName As String, hidden As System.Collections.Generic.List(Of Object))
+    Try
+        Dim coll As Object = CallByName(compDef, collName, CallType.Get)
+        For Each o As Object In coll
+            Try
+                If o.Visible Then
+                    hidden.Add(o)
+                    o.Visible = False
+                End If
+            Catch
+            End Try
+        Next
+    Catch
+    End Try
+End Sub
+
+' ----------------------------------------------------------
+' Capture an image of 1 Part or Assembly: hide sketches/work features, set view orientation
+' ----------------------------------------------------------
+Function RenderDocImage(app As Inventor.Application, doc As Inventor.Document, topName As String, _
+                        viewType As ViewOrientationTypeEnum, bgColor As DR.Color, _
+                        px As Integer, outPath As String) As Boolean
+
+    Dim isTop As Boolean = (doc.FullDocumentName = topName)
+    Dim openedDoc As Inventor.Document = Nothing
+    Try
+        If isTop Then
+            doc.Activate()
+        Else
+            openedDoc = app.Documents.Open(doc.FullDocumentName, True)
+        End If
+    Catch ex As Exception
+        Return False
+    End Try
+
+    Dim compDef As Object = doc.ComponentDefinition
+
+    ' ----- Hide sketches, work features -----
+    Dim hidden As New System.Collections.Generic.List(Of Object)
+    HideCollection(compDef, "Sketches", hidden)
+    HideCollection(compDef, "Sketches3D", hidden)
+    HideCollection(compDef, "WorkPlanes", hidden)
+    HideCollection(compDef, "WorkAxes", hidden)
+    HideCollection(compDef, "WorkPoints", hidden)
+
+    ' ----- Save camera if this is the assembly currently open by the user -----
+    Dim eye0 As Inventor.Point = Nothing
+    Dim target0 As Inventor.Point = Nothing
+    Dim up0 As Inventor.UnitVector = Nothing
+    Dim w0 As Double = 0
+    Dim h0 As Double = 0
+    Dim dispMode0 As DisplayModeEnum = DisplayModeEnum.kShadedWithEdgesRendering
+    Dim savedCam As Boolean = False
+    If isTop Then
+        Try
+            Dim v0 As Inventor.View = app.ActiveView
+            dispMode0 = v0.DisplayMode
+            Dim c0 As Inventor.Camera = v0.Camera
+            eye0 = c0.Eye.Copy()
+            target0 = c0.Target.Copy()
+            up0 = c0.UpVector.Copy()
+            c0.GetExtents(w0, h0)
+            savedCam = True
+        Catch
+            savedCam = False
+        End Try
+    End If
+
+    ' ----- View orientation + capture -----
+    Dim result As Boolean = False
+    Try
+        Dim v As Inventor.View = app.ActiveView
+        v.DisplayMode = DisplayModeEnum.kShadedWithEdgesRendering
+        Dim cam As Inventor.Camera = v.Camera
+        cam.ViewOrientationType = viewType
+        cam.Apply()
+        v.Fit()
+        v.SaveAsBitmap(outPath, px, px)
+        If bgColor.ToArgb() <> DR.Color.White.ToArgb() Then MakeBackground(outPath, bgColor)   ' white background is handled by Inventor; only process when Black is chosen
+        result = True
+    Catch ex As Exception
+        result = False
+    End Try
+
+    ' ----- Restore camera / display -----
+    If savedCam Then
+        Try
+            Dim v1 As Inventor.View = app.ActiveView
+            Dim c1 As Inventor.Camera = v1.Camera
+            c1.Eye = eye0
+            c1.Target = target0
+            c1.UpVector = up0
+            c1.SetExtents(w0, h0)
+            c1.Apply()
+            v1.DisplayMode = dispMode0
+        Catch
+        End Try
+    End If
+
+    For Each o As Object In hidden
+        Try
+            o.Visible = True
+        Catch
+        End Try
+    Next
+
+    If openedDoc IsNot Nothing Then
+        Try
+            openedDoc.Close(True)
+        Catch
+        End Try
+    End If
+
+    Return result
+End Function
+
+' ----------------------------------------------------------
+' Square-tile grid dialog
+' ----------------------------------------------------------
+Function ShowOptionsDialog(items As System.Collections.Generic.List(Of Inventor.Document), _
+                           levels As System.Collections.Generic.List(Of Integer), _
+                           previewPaths As System.Collections.Generic.List(Of String), _
+                           selDocs As System.Collections.Generic.List(Of Inventor.Document), _
+                           selLevels As System.Collections.Generic.List(Of Integer), _
+                           ByRef useBlack As Boolean, _
+                           ByRef viewType As ViewOrientationTypeEnum) As Boolean
+
+    Dim viewNames() As String = {"ISO - Top Right (default)", "ISO - Top Left", "ISO - Bottom Right", "ISO - Bottom Left", _
+                                 "Front", "Back", "Top", "Bottom", "Left", "Right"}
+    Dim viewTypes() As ViewOrientationTypeEnum = { _
+        ViewOrientationTypeEnum.kIsoTopRightViewOrientation, _
+        ViewOrientationTypeEnum.kIsoTopLeftViewOrientation, _
+        ViewOrientationTypeEnum.kIsoBottomRightViewOrientation, _
+        ViewOrientationTypeEnum.kIsoBottomLeftViewOrientation, _
+        ViewOrientationTypeEnum.kFrontViewOrientation, _
+        ViewOrientationTypeEnum.kBackViewOrientation, _
+        ViewOrientationTypeEnum.kTopViewOrientation, _
+        ViewOrientationTypeEnum.kBottomViewOrientation, _
+        ViewOrientationTypeEnum.kLeftViewOrientation, _
+        ViewOrientationTypeEnum.kRightViewOrientation}
+
+    Dim frm As New WF.Form()
+    frm.Text = "Select Assemblies / Parts to export images to Excel"
+    frm.ClientSize = New DR.Size(904, 716)
+    frm.StartPosition = WF.FormStartPosition.CenterScreen
+    frm.FormBorderStyle = WF.FormBorderStyle.FixedDialog
+    frm.MaximizeBox = False
+    frm.MinimizeBox = False
+    frm.TopMost = True
+
+    ' ----- Scroll container holding the square tiles -----
+    Dim flow As New WF.FlowLayoutPanel()
+    flow.Location = New DR.Point(12, 12)
+    flow.Size = New DR.Size(880, 560)
+    flow.AutoScroll = True
+    flow.BackColor = DR.Color.FromArgb(235, 235, 235)
+    flow.BorderStyle = WF.BorderStyle.FixedSingle
+    frm.Controls.Add(flow)
+
+    Dim tileSize As Integer = 200
+    Dim chks As New System.Collections.Generic.List(Of WF.CheckBox)
+    Dim titleFont As New DR.Font("Segoe UI", 8.0F, DR.FontStyle.Bold)
+
+    For i As Integer = 0 To items.Count - 1
+        Dim d As Inventor.Document = items(i)
+        Dim isAsm As Boolean = (d.DocumentType = DocumentTypeEnum.kAssemblyDocumentObject)
+
+        ' Tile
+        Dim tile As New WF.Panel()
+        tile.Size = New DR.Size(tileSize, tileSize)
+        tile.Margin = New WF.Padding(6)
+        tile.BorderStyle = WF.BorderStyle.FixedSingle
+
+        ' Image
+        Dim pb As New WF.PictureBox()
+        pb.Dock = WF.DockStyle.Fill
+        pb.BackColor = DR.Color.White
+        pb.SizeMode = WF.PictureBoxSizeMode.Zoom
+        Try
+            If previewPaths(i) <> "" AndAlso System.IO.File.Exists(previewPaths(i)) Then
+                Dim tmp As DR.Image = DR.Image.FromFile(previewPaths(i))
+                pb.Image = New DR.Bitmap(tmp)
+                tmp.Dispose()
+            Else
+                pb.BackColor = DR.Color.LightGray
+            End If
+        Catch
+            pb.BackColor = DR.Color.LightGray
+        End Try
+        tile.Controls.Add(pb)
+
+        ' Part Number + name (top-left); assemblies get [ASM] prefix and blue color
+        Dim partNo As String = GetPartNo(d)
+        Dim fileName As String = System.IO.Path.GetFileNameWithoutExtension(d.FullDocumentName)
+        Dim caption As String = partNo
+        If isAsm Then caption = "[ASM] " & partNo
+        If partNo <> fileName Then caption = caption & vbCrLf & fileName
+
+        Dim lbl As New WF.Label()
+        lbl.Text = caption
+        lbl.Font = titleFont
+        lbl.AutoSize = True
+        lbl.MaximumSize = New DR.Size(tileSize - 12, 0)
+        lbl.BackColor = DR.Color.Transparent
+        If isAsm Then
+            lbl.ForeColor = DR.Color.MediumBlue
+        Else
+            lbl.ForeColor = DR.Color.Black
+        End If
+        lbl.Location = New DR.Point(3, 3)
+        pb.Controls.Add(lbl)
+
+        ' Checkbox (bottom-right)
+        Dim chk As New WF.CheckBox()
+        chk.Text = ""
+        chk.AutoSize = False
+        chk.Size = New DR.Size(22, 22)
+        chk.BackColor = DR.Color.Transparent
+        chk.Checked = True
+        chk.Location = New DR.Point(tileSize - 2 - 28, tileSize - 2 - 28)
+        pb.Controls.Add(chk)
+        chk.BringToFront()
+
+        ' Clicking image / caption also toggles
+        pb.Tag = chk
+        lbl.Tag = chk
+        AddHandler pb.Click, AddressOf ToggleTile
+        AddHandler lbl.Click, AddressOf ToggleTile
+
+        chks.Add(chk)
+        flow.Controls.Add(tile)
+    Next
+
+    ' ----- Select All / Deselect All buttons -----
+    Dim btnAll As New WF.Button()
+    btnAll.Text = "Select All"
+    btnAll.Location = New DR.Point(12, 584)
+    btnAll.Size = New DR.Size(110, 28)
+    frm.Controls.Add(btnAll)
+
+    Dim btnNone As New WF.Button()
+    btnNone.Text = "Deselect All"
+    btnNone.Location = New DR.Point(130, 584)
+    btnNone.Size = New DR.Size(120, 28)
+    frm.Controls.Add(btnNone)
+
+    AddHandler btnAll.Click, Sub(s, e)
+                                 For Each c As WF.CheckBox In chks
+                                     c.Checked = True
+                                 Next
+                             End Sub
+    AddHandler btnNone.Click, Sub(s, e)
+                                  For Each c As WF.CheckBox In chks
+                                      c.Checked = False
+                                  Next
+                              End Sub
+
+    ' ----- Image background option -----
+    Dim lblBg As New WF.Label()
+    lblBg.Text = "Background:"
+    lblBg.Location = New DR.Point(12, 632)
+    lblBg.AutoSize = True
+    frm.Controls.Add(lblBg)
+
+    Dim cmbBg As New WF.ComboBox()
+    cmbBg.DropDownStyle = WF.ComboBoxStyle.DropDownList
+    cmbBg.Items.Add("White")
+    cmbBg.Items.Add("Black")
+    cmbBg.SelectedIndex = 0
+    cmbBg.Location = New DR.Point(100, 628)
+    cmbBg.Size = New DR.Size(140, 24)
+    frm.Controls.Add(cmbBg)
+
+    ' ----- View angle option -----
+    Dim lblView As New WF.Label()
+    lblView.Text = "View angle:"
+    lblView.Location = New DR.Point(290, 632)
+    lblView.AutoSize = True
+    frm.Controls.Add(lblView)
+
+    Dim cmbView As New WF.ComboBox()
+    cmbView.DropDownStyle = WF.ComboBoxStyle.DropDownList
+    For Each n As String In viewNames
+        cmbView.Items.Add(n)
+    Next
+    cmbView.SelectedIndex = 0
+    cmbView.Location = New DR.Point(370, 628)
+    cmbView.Size = New DR.Size(220, 24)
+    frm.Controls.Add(cmbView)
+
+    Dim lblNote As New WF.Label()
+    lblNote.Text = "(Order: Assembly -> its parts -> sub-assembly...  Preview images always use ISO with white background; Excel images use the chosen background and view angle.)"
+    lblNote.Location = New DR.Point(12, 664)
+    lblNote.AutoSize = True
+    lblNote.ForeColor = DR.Color.DimGray
+    frm.Controls.Add(lblNote)
+
+    ' ----- OK / Cancel -----
+    Dim btnOK As New WF.Button()
+    btnOK.Text = "Export Excel"
+    btnOK.Location = New DR.Point(704, 676)
+    btnOK.Size = New DR.Size(90, 32)
+    btnOK.DialogResult = WF.DialogResult.OK
+    frm.Controls.Add(btnOK)
+
+    Dim btnCancel As New WF.Button()
+    btnCancel.Text = "Cancel"
+    btnCancel.Location = New DR.Point(802, 676)
+    btnCancel.Size = New DR.Size(90, 32)
+    btnCancel.DialogResult = WF.DialogResult.Cancel
+    frm.Controls.Add(btnCancel)
+
+    frm.AcceptButton = btnOK
+    frm.CancelButton = btnCancel
+
+    If frm.ShowDialog() <> WF.DialogResult.OK Then Return False
+
+    For i As Integer = 0 To chks.Count - 1
+        If chks(i).Checked Then
+            selDocs.Add(items(i))
+            selLevels.Add(levels(i))
+        End If
+    Next
+    useBlack = (cmbBg.SelectedIndex = 1)
+    viewType = viewTypes(cmbView.SelectedIndex)
+    Return True
+End Function
+
+' Clicking image or caption toggles the checkbox
+Sub ToggleTile(sender As Object, e As System.EventArgs)
+    Dim c As WF.CheckBox = CType(CType(sender, WF.Control).Tag, WF.CheckBox)
+    c.Checked = Not c.Checked
+End Sub
+
+' ----------------------------------------------------------
+' Change background (only used when Black is chosen): replace the
+' background color in the image with bgColor.
+' Sample background color from 4 corners; every pixel matching the
+' background color (including background regions enclosed inside
+' ring-shaped parts) is replaced, then flood-fill to handle gradient.
+' ----------------------------------------------------------
+Sub MakeBackground(imgFile As String, bgColor As DR.Color)
+    Dim src As DR.Image = DR.Image.FromFile(imgFile)
+    Dim bmp As New DR.Bitmap(src)
+    src.Dispose()
+
+    Dim w As Integer = bmp.Width
+    Dim h As Integer = bmp.Height
+
+    Dim px(w - 1, h - 1) As DR.Color
+    For x As Integer = 0 To w - 1
+        For y As Integer = 0 To h - 1
+            px(x, y) = bmp.GetPixel(x, y)
+        Next
+    Next
+
+    Dim refs() As DR.Color = {px(0, 0), px(w - 1, 0), px(0, h - 1), px(w - 1, h - 1)}
+
+    Dim tolSeed As Integer = 12
+    Dim tolAbs As Integer = 90
+    Dim tolStep As Integer = 24
+
+    Dim visited(w - 1, h - 1) As Boolean
+    Dim q As New System.Collections.Generic.Queue(Of DR.Point)
+
+    For x As Integer = 0 To w - 1
+        For y As Integer = 0 To h - 1
+            Dim onBorder As Boolean = (x = 0 OrElse y = 0 OrElse x = w - 1 OrElse y = h - 1)
+            Dim d As Integer = MinDist(px(x, y), refs)
+            If d <= tolSeed OrElse (onBorder AndAlso d <= tolAbs) Then
+                visited(x, y) = True
+                q.Enqueue(New DR.Point(x, y))
+            End If
+        Next
+    Next
+
+    Dim toFill As New System.Collections.Generic.List(Of DR.Point)
+    Dim dx() As Integer = {1, -1, 0, 0}
+    Dim dy() As Integer = {0, 0, 1, -1}
+    While q.Count > 0
+        Dim p As DR.Point = q.Dequeue()
+        toFill.Add(p)
+        Dim cp As DR.Color = px(p.X, p.Y)
+        For i As Integer = 0 To 3
+            Dim nx As Integer = p.X + dx(i)
+            Dim ny As Integer = p.Y + dy(i)
+            If nx >= 0 AndAlso ny >= 0 AndAlso nx < w AndAlso ny < h Then
+                If Not visited(nx, ny) Then
+                    Dim cn As DR.Color = px(nx, ny)
+                    If ColorDist(cn, cp) <= tolStep AndAlso MinDist(cn, refs) <= tolAbs Then
+                        visited(nx, ny) = True
+                        q.Enqueue(New DR.Point(nx, ny))
+                    End If
+                End If
+            End If
+        Next
+    End While
+
+    For Each p As DR.Point In toFill
+        bmp.SetPixel(p.X, p.Y, bgColor)
+    Next
+
+    bmp.Save(imgFile, System.Drawing.Imaging.ImageFormat.Png)
+    bmp.Dispose()
+End Sub
+
+Function MinDist(c As DR.Color, refs() As DR.Color) As Integer
+    Dim m As Integer = Integer.MaxValue
+    For Each r As DR.Color In refs
+        Dim d As Integer = ColorDist(c, r)
+        If d < m Then m = d
+    Next
+    Return m
+End Function
+
+Function ColorDist(a As DR.Color, b As DR.Color) As Integer
+    Return Math.Abs(CInt(a.R) - CInt(b.R)) + Math.Abs(CInt(a.G) - CInt(b.G)) + Math.Abs(CInt(a.B) - CInt(b.B))
+End Function
