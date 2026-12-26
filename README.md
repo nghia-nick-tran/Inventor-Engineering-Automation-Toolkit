@@ -89,4 +89,6 @@ Die Quelltexte können direkt im Repository gelesen werden; ein Download oder di
 
 ## Demonstration
 
-Eine zusammenhängende Videodemonstration der fünf Funktionen in Autodesk Inventor wird nach Fertigstellung verlinkt.
+Die Videodemonstration zeigt die fünf Funktionen direkt in Autodesk Inventor.
+
+**[Funktionsdemonstration ansehen (YouTube)](https://www.youtube.com/watch?v=MuuPI12IpWc)**
