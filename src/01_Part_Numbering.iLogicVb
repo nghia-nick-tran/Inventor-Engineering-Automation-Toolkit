@@ -1,0 +1,833 @@
+﻿AddReference "System.Windows.Forms"
+AddReference "System.Drawing"
+Imports WF = System.Windows.Forms
+Imports DR = System.Drawing
+Imports System.Collections.Generic
+Imports System.Text
+
+' ============================================================
+'  RENAME PART NUMBERS BY ASSEMBLY HIERARCHY (iLogic - Inventor)
+'  BPX - N - T1 - 01 ; BPX - N - T1 - 01 - 01 ; ...
+'  Run the rule while the top-level Assembly file is open.
+'
+'  NEW VERSION:
+'   + Option "Skip Inventor-generated parts" (Frame Generator, Skeleton...)
+'   + Editable grid:
+'       - Column "Status": choose "Will rename" / "No change (manual)" per row
+'       - Column "New Part Number": type the desired code directly
+'       - After each edit, index numbers are recalculated automatically
+'       - Button "Clear manual edits" to return to automatic mode
+' ============================================================
+
+Sub Main()
+    Dim topDoc As AssemblyDocument = TryCast(ThisDoc.Document, AssemblyDocument)
+    If topDoc Is Nothing Then
+        WF.MessageBox.Show("Please open the top-level Assembly file and run the rule again.", "Change Part Number", WF.MessageBoxButtons.OK, WF.MessageBoxIcon.Warning)
+        Return
+    End If
+    Tool.Run(topDoc, ThisApplication)
+End Sub
+
+Class Tool
+
+    ' ---------- Status strings (used for the ComboBox column) ----------
+    Const STA_REN As String = "Will rename"
+    Const STA_KEEP As String = "Keep (already correct)"
+    Const STA_LIB As String = "Library - no change"
+    Const STA_PUR As String = "Purchased - no change"
+    Const STA_REF As String = "Reference - no change"
+    Const STA_GEN As String = "Inventor-generated - no change"
+    Const STA_MAN As String = "No change (manual)"
+    Const STA_NONE As String = "No change (assemblies only)"
+    Const STA_TOP As String = "Top assembly - keep"
+
+    ' ---------- Data types ----------
+    Public Class PlanItem
+        Public Level As Integer
+        Public IsAsm As Boolean
+        Public Doc As Document
+        Public Key As String
+        Public OldPN As String
+        Public NewPN As String
+        Public Rename As Boolean
+        Public Cat As String      ' ren, keep, lib, pur, ref, gen, man, none, top
+        Public Status As String
+    End Class
+
+    Public Class WinWrap
+        Implements WF.IWin32Window
+        Private h As IntPtr
+        Public Sub New(handle As Integer)
+            h = New IntPtr(handle)
+        End Sub
+        Public ReadOnly Property Handle As IntPtr Implements WF.IWin32Window.Handle
+            Get
+                Return h
+            End Get
+        End Property
+    End Class
+
+    ' ---------- State ----------
+    Shared gTop As AssemblyDocument
+    Shared gApp As Inventor.Application
+    Shared gItems As New List(Of PlanItem)
+    Shared gDone As New Dictionary(Of String, String)
+    Shared gOverride As New Dictionary(Of String, Integer)   ' 1 = force rename, 2 = force keep
+    Shared gCustom As New Dictionary(Of String, String)      ' user-typed codes
+    Shared gFilling As Boolean = False
+    Shared gPending As Boolean = False
+    Shared gQuiet As Boolean = False
+
+    ' ---------- Keywords to detect Inventor-generated parts (add/remove as needed) ----------
+    ' Searched in Attribute Set names of the file / occurrence
+    Shared gGenAttrKeys As String() = New String() {"frame", "skeleton"}
+    ' Searched in path + file name
+    Shared gGenPathKeys As String() = New String() {"Frame Members", "Frame Generator", "FrameGenerator", "Skeleton"}
+
+    ' ---------- Options ----------
+    Shared oPrefix As String = ""
+    Shared oSep As String = " - "
+    Shared oFmt As String = "00"
+    Shared oStart As Integer = 1
+    Shared oRenameTop As Boolean = False
+    Shared oRenameParts As Boolean = True
+    Shared oAsmFirst As Boolean = False
+    Shared oForce As Boolean = False
+    Shared oSkipCC As Boolean = True
+    Shared oSkipPurch As Boolean = True
+    Shared oSkipRef As Boolean = True
+    Shared oSkipGen As Boolean = True
+    Shared oSkipPaths As New List(Of String)
+
+    ' ---------- Controls ----------
+    Shared fForm As WF.Form
+    Shared tPrefix As WF.TextBox
+    Shared tSep As WF.TextBox
+    Shared tPath As WF.TextBox
+    Shared nDig As WF.NumericUpDown
+    Shared nStart As WF.NumericUpDown
+    Shared cSkipLib As WF.CheckBox
+    Shared cSkipPurch As WF.CheckBox
+    Shared cSkipRef As WF.CheckBox
+    Shared cSkipGen As WF.CheckBox
+    Shared cForce As WF.CheckBox
+    Shared cTop As WF.CheckBox
+    Shared cParts As WF.CheckBox
+    Shared cAsmFirst As WF.CheckBox
+    Shared lblCount As WF.Label
+    Shared lblSample As WF.Label
+    Shared grid As WF.DataGridView
+    Shared txtLog As WF.TextBox
+
+    ' ============================================================
+    Shared Sub Run(doc As AssemblyDocument, app As Inventor.Application)
+        gTop = doc
+        gApp = app
+        gOverride.Clear()
+        gCustom.Clear()
+        BuildForm()
+        UpdateSample()
+        If BuildPlan() Then FillGrid()
+        fForm.Show(New WinWrap(app.MainFrameHWND))
+        While fForm.Visible
+            WF.Application.DoEvents()
+            System.Threading.Thread.Sleep(30)
+        End While
+        fForm.Dispose()
+    End Sub
+
+    ' ============================================================
+    '  UI
+    ' ============================================================
+    Shared Function MkLabel(parent As WF.Control, Text As String, x As Integer, y As Integer) As WF.Label
+        Dim l As New WF.Label()
+        l.Text = Text : l.Location = New DR.Point(x, y) : l.AutoSize = True
+        parent.Controls.Add(l)
+        Return l
+    End Function
+
+    Shared Function MkCheck(parent As WF.Control, Text As String, chk As Boolean, x As Integer, y As Integer) As WF.CheckBox
+        Dim c As New WF.CheckBox()
+        c.Text = Text : c.Checked = chk
+        c.Location = New DR.Point(x, y) : c.AutoSize = True
+        parent.Controls.Add(c)
+        Return c
+    End Function
+
+    Shared Sub BuildForm()
+        Dim navy As DR.Color = DR.Color.FromArgb(0, 0, 139)
+        Dim anchTR As WF.AnchorStyles = WF.AnchorStyles.Top Or WF.AnchorStyles.Right
+        Dim anchTLR As WF.AnchorStyles = WF.AnchorStyles.Top Or WF.AnchorStyles.Left Or WF.AnchorStyles.Right
+
+        fForm = New WF.Form()
+        fForm.Text = "Rename Part Numbers by Assembly Hierarchy"
+        fForm.Font = New DR.Font("Segoe UI", 9.0F)
+        fForm.BackColor = DR.Color.FromArgb(243, 244, 247)
+        fForm.StartPosition = WF.FormStartPosition.CenterScreen
+        fForm.ClientSize = New DR.Size(740, 835)
+        fForm.MinimumSize = New DR.Size(756, 700)
+
+        ' --- Row 1: Prefix / total count / suffix digits ---
+        MkLabel(fForm, "Prefix:", 10, 15)
+        tPrefix = New WF.TextBox()
+        tPrefix.Location = New DR.Point(60, 11) : tPrefix.Width = 200
+        tPrefix.Text = "BPX - N - T1"
+        fForm.Controls.Add(tPrefix)
+
+        Dim l1 As WF.Label = MkLabel(fForm, "Total parts & assemblies:", 290, 15)
+        lblCount = New WF.Label()
+        lblCount.AutoSize = False : lblCount.Size = New DR.Size(55, 24)
+        lblCount.Location = New DR.Point(465, 11)
+        lblCount.BorderStyle = WF.BorderStyle.FixedSingle
+        lblCount.BackColor = DR.Color.FromArgb(225, 225, 225)
+        lblCount.TextAlign = DR.ContentAlignment.MiddleCenter
+        lblCount.Text = "0"
+        fForm.Controls.Add(lblCount)
+
+        Dim l2 As WF.Label = MkLabel(fForm, "Suffix digits:", 545, 15)
+        l2.Anchor = anchTR
+        lblCount.Anchor = anchTR : l1.Anchor = anchTR
+        nDig = New WF.NumericUpDown()
+        nDig.Location = New DR.Point(650, 11) : nDig.Width = 55
+        nDig.Minimum = 1 : nDig.Maximum = 5 : nDig.Value = 2
+        nDig.Anchor = anchTR
+        fForm.Controls.Add(nDig)
+
+        ' --- Options ---
+        cSkipLib = MkCheck(fForm, "Skip library parts (Content Center, bolts, frames...)", True, 10, 46)
+        cSkipPurch = MkCheck(fForm, "Skip BOM Structure = Purchased", True, 10, 70)
+        cSkipRef = MkCheck(fForm, "Skip BOM Structure = Reference", True, 10, 94)
+        cForce = MkCheck(fForm, "Overwrite all (including correct codes)", False, 10, 118)
+        cTop = MkCheck(fForm, "Rename top assembly to match Prefix", False, 395, 46)
+        cParts = MkCheck(fForm, "Rename Parts (uncheck = assemblies only)", True, 395, 70)
+        cAsmFirst = MkCheck(fForm, "Number sub-assemblies first, Parts after", False, 395, 94)
+        ' >>> NEW OPTION <<<
+        cSkipGen = MkCheck(fForm, "Skip Inventor-generated parts (Frame Generator, Skeleton...)", True, 395, 118)
+
+        ' --- Row separator / start / paths ---
+        MkLabel(fForm, "Separator:", 10, 152)
+        tSep = New WF.TextBox()
+        tSep.Location = New DR.Point(75, 148) : tSep.Width = 50 : tSep.Text = " - "
+        fForm.Controls.Add(tSep)
+        MkLabel(fForm, "Start from:", 140, 152)
+        nStart = New WF.NumericUpDown()
+        nStart.Location = New DR.Point(215, 148) : nStart.Width = 55
+        nStart.Minimum = 0 : nStart.Maximum = 9999 : nStart.Value = 1
+        fForm.Controls.Add(nStart)
+        MkLabel(fForm, "Skip paths containing (separated by ;):", 290, 152)
+        tPath = New WF.TextBox()
+        tPath.Location = New DR.Point(520, 148) : tPath.Width = 200
+        tPath.Text = "Content Center Files;Libraries;Library;Thu vien"
+        tPath.Anchor = anchTLR
+        fForm.Controls.Add(tPath)
+
+        ' --- Buttons ---
+        Dim bPrev As New WF.Button()
+        bPrev.Text = "Preview" : bPrev.Size = New DR.Size(150, 32)
+        bPrev.Location = New DR.Point(30, 182)
+        bPrev.BackColor = DR.Color.White
+        fForm.Controls.Add(bPrev)
+        Dim bExec As New WF.Button()
+        bExec.Text = "Execute Rename" : bExec.Size = New DR.Size(170, 32)
+        bExec.Location = New DR.Point(200, 182)
+        bExec.BackColor = DR.Color.White
+        fForm.Controls.Add(bExec)
+        Dim bReset As New WF.Button()
+        bReset.Text = "Clear Manual Edits" : bReset.Size = New DR.Size(150, 32)
+        bReset.Location = New DR.Point(390, 182)
+        bReset.BackColor = DR.Color.White
+        fForm.Controls.Add(bReset)
+
+        ' --- Code structure panel ---
+        Dim pnl As New WF.Panel()
+        pnl.BackColor = DR.Color.White
+        pnl.Location = New DR.Point(10, 226) : pnl.Size = New DR.Size(720, 150)
+        pnl.Anchor = anchTLR
+        fForm.Controls.Add(pnl)
+
+        Dim lt As New WF.Label()
+        lt.AutoSize = False : lt.Size = New DR.Size(720, 24) : lt.Location = New DR.Point(0, 6)
+        lt.TextAlign = DR.ContentAlignment.MiddleCenter
+        lt.Font = New DR.Font("Segoe UI", 11.0F, DR.FontStyle.Bold)
+        lt.ForeColor = navy : lt.Text = "Part Number Code Structure"
+        lt.Anchor = anchTLR
+        pnl.Controls.Add(lt)
+
+        Dim ls As New WF.Label()
+        ls.AutoSize = False : ls.Size = New DR.Size(720, 18) : ls.Location = New DR.Point(0, 30)
+        ls.TextAlign = DR.ContentAlignment.MiddleCenter
+        ls.Font = New DR.Font("Segoe UI", 8.5F)
+        ls.ForeColor = DR.Color.Gray
+        ls.Text = "Prefix + [Parent assembly index] + [Index within assembly]"
+        ls.Anchor = anchTLR
+        pnl.Controls.Add(ls)
+
+        lblSample = New WF.Label()
+        lblSample.AutoSize = False : lblSample.Size = New DR.Size(700, 66) : lblSample.Location = New DR.Point(14, 54)
+        lblSample.Font = New DR.Font("Consolas", 10.0F, DR.FontStyle.Bold)
+        lblSample.ForeColor = navy
+        lblSample.Anchor = anchTLR
+        pnl.Controls.Add(lblSample)
+
+        Dim ln As New WF.Label()
+        ln.AutoSize = False : ln.Size = New DR.Size(720, 18) : ln.Location = New DR.Point(0, 126)
+        ln.TextAlign = DR.ContentAlignment.MiddleCenter
+        ln.Font = New DR.Font("Segoe UI", 8.0F, DR.FontStyle.Italic)
+        ln.ForeColor = DR.Color.Gray
+        ln.Text = "Note: numbering restarts at each level; a file appearing multiple times gets one code (first occurrence only)."
+        ln.Anchor = anchTLR
+        pnl.Controls.Add(ln)
+
+        ' --- Preview grid (EDITABLE) ---
+        grid = New WF.DataGridView()
+        grid.Location = New DR.Point(10, 384) : grid.Size = New DR.Size(720, 286)
+        grid.Anchor = WF.AnchorStyles.Top Or WF.AnchorStyles.Bottom Or WF.AnchorStyles.Left Or WF.AnchorStyles.Right
+        grid.AllowUserToAddRows = False
+        grid.AllowUserToDeleteRows = False
+        grid.AllowUserToResizeRows = False
+        grid.ReadOnly = False
+        grid.EditMode = WF.DataGridViewEditMode.EditOnEnter
+        grid.RowHeadersVisible = False
+        grid.SelectionMode = WF.DataGridViewSelectionMode.FullRowSelect
+        grid.MultiSelect = False
+        grid.BackgroundColor = DR.Color.White
+        grid.EnableHeadersVisualStyles = False
+        grid.ColumnHeadersHeightSizeMode = WF.DataGridViewColumnHeadersHeightSizeMode.DisableResizing
+        grid.ColumnHeadersHeight = 44
+        grid.ColumnHeadersDefaultCellStyle.BackColor = navy
+        grid.ColumnHeadersDefaultCellStyle.ForeColor = DR.Color.White
+        grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = navy
+        grid.ColumnHeadersDefaultCellStyle.Font = New DR.Font("Segoe UI", 9.0F, DR.FontStyle.Bold)
+        grid.ColumnHeadersDefaultCellStyle.Alignment = WF.DataGridViewContentAlignment.MiddleCenter
+        grid.ColumnHeadersDefaultCellStyle.WrapMode = WF.DataGridViewTriState.True
+        grid.DefaultCellStyle.SelectionBackColor = DR.Color.FromArgb(0, 120, 215)
+        grid.DefaultCellStyle.SelectionForeColor = DR.Color.White
+        grid.RowTemplate.Height = 26
+        grid.CellBorderStyle = WF.DataGridViewCellBorderStyle.SingleHorizontal
+        grid.Columns.Add("lvl", "Assembly Level")
+        grid.Columns.Add("typ", "Type")
+        grid.Columns.Add("old", "Original Part Number (click to view 3D)")
+        grid.Columns.Add("new", "New Part Number (editable)")
+
+        Dim cbSta As New WF.DataGridViewComboBoxColumn()
+        cbSta.Name = "sta"
+        cbSta.HeaderText = "Status (click to select)"
+        cbSta.FlatStyle = WF.FlatStyle.Flat
+        cbSta.Items.AddRange(New Object() {STA_REN, STA_KEEP, STA_LIB, STA_PUR, STA_REF, STA_GEN, STA_MAN, STA_NONE, STA_TOP})
+        grid.Columns.Add(cbSta)
+
+        grid.Columns(0).Width = 110
+        grid.Columns(1).Width = 70
+        grid.Columns(2).AutoSizeMode = WF.DataGridViewAutoSizeColumnMode.Fill
+        grid.Columns(3).AutoSizeMode = WF.DataGridViewAutoSizeColumnMode.Fill
+        grid.Columns(4).Width = 170
+        grid.Columns(0).ReadOnly = True
+        grid.Columns(1).ReadOnly = True
+        grid.Columns(2).ReadOnly = True
+        fForm.Controls.Add(grid)
+
+        ' --- Log ---
+        Dim lg As WF.Label = MkLabel(fForm, "Log:", 10, 676)
+        lg.Anchor = WF.AnchorStyles.Bottom Or WF.AnchorStyles.Left
+        txtLog = New WF.TextBox()
+        txtLog.Multiline = True : txtLog.ReadOnly = True
+        txtLog.ScrollBars = WF.ScrollBars.Vertical
+        txtLog.BackColor = DR.Color.White
+        txtLog.Location = New DR.Point(10, 696) : txtLog.Size = New DR.Size(720, 130)
+        txtLog.Anchor = WF.AnchorStyles.Bottom Or WF.AnchorStyles.Left Or WF.AnchorStyles.Right
+        fForm.Controls.Add(txtLog)
+
+        ' --- Events ---
+        AddHandler bPrev.Click, AddressOf OnPreview
+        AddHandler bExec.Click, AddressOf OnExecute
+        AddHandler bReset.Click, AddressOf OnReset
+        AddHandler grid.CellClick, AddressOf OnCellClick
+        AddHandler grid.CellValueChanged, AddressOf OnCellValueChanged
+        AddHandler grid.CurrentCellDirtyStateChanged, AddressOf OnDirty
+        AddHandler grid.DataError, AddressOf OnGridError
+        AddHandler tPrefix.TextChanged, AddressOf OnInputChanged
+        AddHandler tSep.TextChanged, AddressOf OnInputChanged
+        AddHandler nDig.ValueChanged, AddressOf OnInputChanged
+        AddHandler nStart.ValueChanged, AddressOf OnInputChanged
+    End Sub
+
+    Shared Sub UpdateSample()
+        If lblSample Is Nothing Then Return
+        Dim p As String = tPrefix.Text.Trim()
+        If p = "" Then p = "<Prefix>"
+        Dim fm As String = New String("0"c, CInt(nDig.Value))
+        Dim st As Integer = CInt(nStart.Value)
+        Dim s1 As String = st.ToString(fm)
+        Dim s2 As String = (st + 1).ToString(fm)
+        Dim sp As String = tSep.Text
+        lblSample.Text = "Top assembly (open)          : " & p & vbCrLf & _
+                         "Level-1 assembly             : " & p & sp & s1 & ", " & p & sp & s2 & ", ..." & vbCrLf & _
+                         "Children of assembly " & s1 & "    : " & p & sp & s1 & sp & s1 & ", " & p & sp & s1 & sp & s2 & ", ..." & vbCrLf & _
+                         "Deeper-level part            : " & p & sp & s1 & sp & s1 & sp & s1 & ", ..."
+    End Sub
+
+    Shared Sub Log(s As String)
+        txtLog.AppendText("[" & DateTime.Now.ToString("HH:mm:ss") & "] " & s & vbCrLf)
+    End Sub
+
+    ' ============================================================
+    '  EVENTS
+    ' ============================================================
+    Shared Sub OnInputChanged(sender As Object, e As EventArgs)
+        UpdateSample()
+    End Sub
+
+    Shared Sub OnPreview(sender As Object, e As EventArgs)
+        If BuildPlan() Then FillGrid()
+    End Sub
+
+    Shared Sub OnReset(sender As Object, e As EventArgs)
+        gOverride.Clear()
+        gCustom.Clear()
+        If BuildPlan() Then FillGrid()
+        Log("Cleared all manual edits, back to automatic.")
+    End Sub
+
+    Shared Sub OnGridError(sender As Object, e As WF.DataGridViewDataErrorEventArgs)
+        e.ThrowException = False
+    End Sub
+
+    ' Commit immediately after selecting from ComboBox so CellValueChanged fires
+    Shared Sub OnDirty(sender As Object, e As EventArgs)
+        If grid.IsCurrentCellDirty AndAlso grid.CurrentCell IsNot Nothing Then
+            If grid.CurrentCell.ColumnIndex = 4 Then
+                grid.CommitEdit(WF.DataGridViewDataErrorContexts.Commit)
+            End If
+        End If
+    End Sub
+
+    ' User edits Status or New Part Number in the grid
+    Shared Sub OnCellValueChanged(sender As Object, e As WF.DataGridViewCellEventArgs)
+        If gFilling Then Return
+        If e.RowIndex < 0 Then Return
+        Dim it As PlanItem = TryCast(grid.Rows(e.RowIndex).Tag, PlanItem)
+        If it Is Nothing OrElse it.Level = 0 Then Return
+        Dim o As Object = grid.Rows(e.RowIndex).Cells(e.ColumnIndex).Value
+
+        If e.ColumnIndex = 4 Then
+            If o Is Nothing Then Return
+            If CStr(o) = STA_REN Then
+                gOverride(it.Key) = 1
+            Else
+                gOverride(it.Key) = 2
+            End If
+            ScheduleRebuild()
+        ElseIf e.ColumnIndex = 3 Then
+            Dim v As String = ""
+            If o IsNot Nothing Then v = CStr(o).Trim()
+            If v = it.NewPN Then Return
+            If v = "" Then
+                gCustom.Remove(it.Key)
+            Else
+                gCustom(it.Key) = v
+                gOverride(it.Key) = 1
+            End If
+            ScheduleRebuild()
+        End If
+    End Sub
+
+    ' Recalculate index numbers AFTER the grid event finishes (avoid reentrant errors)
+    Shared Sub ScheduleRebuild()
+        If gPending Then Return
+        gPending = True
+        fForm.BeginInvoke(New WF.MethodInvoker(AddressOf DoRebuild))
+    End Sub
+
+    Shared Sub DoRebuild()
+        gPending = False
+        Dim first As Integer = -1
+        Dim sel As Integer = -1
+        Try
+            first = grid.FirstDisplayedScrollingRowIndex
+            If grid.CurrentCell IsNot Nothing Then sel = grid.CurrentCell.RowIndex
+        Catch
+        End Try
+        Try
+            grid.EndEdit()
+        Catch
+        End Try
+        If BuildPlan(True) Then FillGrid()
+        Try
+            If first >= 0 AndAlso first < grid.Rows.Count Then grid.FirstDisplayedScrollingRowIndex = first
+            If sel >= 0 AndAlso sel < grid.Rows.Count Then grid.CurrentCell = grid.Rows(sel).Cells(0)
+        Catch
+        End Try
+    End Sub
+
+    Shared Sub OnCellClick(sender As Object, e As WF.DataGridViewCellEventArgs)
+        If e.RowIndex < 0 Then Return
+        If e.ColumnIndex > 2 Then Return      ' columns 3, 4 are editable, no zoom
+        Dim it As PlanItem = TryCast(grid.Rows(e.RowIndex).Tag, PlanItem)
+        If it Is Nothing Then Return
+        LogAttr(it)
+        ZoomTo(it)
+    End Sub
+
+    ' Log Attribute Set names of the file (to identify how Inventor marks parts)
+    Shared Sub LogAttr(it As PlanItem)
+        Try
+            Dim sb As New StringBuilder()
+            For Each a As AttributeSet In it.Doc.AttributeSets
+                If sb.Length > 0 Then sb.Append(", ")
+                sb.Append(a.Name)
+            Next
+            If sb.Length > 0 Then Log("Attr [" & IO.Path.GetFileName(it.Doc.FullFileName) & "]: " & sb.ToString())
+        Catch
+        End Try
+    End Sub
+
+    Shared Sub OnExecute(sender As Object, e As EventArgs)
+        Try
+            grid.EndEdit()
+        Catch
+        End Try
+        If Not BuildPlan() Then Return
+        FillGrid()
+        Dim n As Integer = 0
+        For Each it As PlanItem In gItems
+            If it.Rename Then n += 1
+        Next
+        If n = 0 Then
+            WF.MessageBox.Show(fForm, "No parts need to be renamed.", "Change Part Number", WF.MessageBoxButtons.OK, WF.MessageBoxIcon.Information)
+            Return
+        End If
+        If WF.MessageBox.Show(fForm, "Will rename Part Numbers of " & n & " files. Continue?", "Confirm", WF.MessageBoxButtons.YesNo, WF.MessageBoxIcon.Question) <> WF.DialogResult.Yes Then Return
+
+        Dim ok As Integer = 0, fail As Integer = 0
+        For Each it As PlanItem In gItems
+            If it.Rename Then
+                Try
+                    it.Doc.PropertySets.Item("Design Tracking Properties").Item("Part Number").Value = it.NewPN
+                    ok += 1
+                Catch ex As Exception
+                    fail += 1
+                    Log("ERROR: " & IO.Path.GetFileName(it.Doc.FullFileName) & " : " & ex.Message)
+                End Try
+            End If
+        Next
+        Try
+            gTop.Update()
+        Catch
+        End Try
+        Log("RENAMED: " & ok & " files | ERRORS: " & fail & " files. Remember to Save All.")
+        Log("================================")
+        If BuildPlan() Then FillGrid()
+    End Sub
+
+    ' ============================================================
+    '  3D VIEW: select + zoom to component in assembly
+    ' ============================================================
+    Shared Sub ZoomTo(it As PlanItem)
+        Try
+            gTop.Activate()
+            If it.Doc.FullFileName = gTop.FullFileName Then
+                gTop.SelectSet.Clear()
+                gApp.ActiveView.Fit()
+                Return
+            End If
+            Dim en As ComponentOccurrencesEnumerator = gTop.ComponentDefinition.Occurrences.AllReferencedOccurrences(it.Doc)
+            If en.Count = 0 Then
+                Log("Component not found in assembly tree.")
+                Return
+            End If
+            Dim occ As ComponentOccurrence = en.Item(1)
+            gTop.SelectSet.Clear()
+            gTop.SelectSet.Select(occ)
+
+            Dim bx As Box = occ.RangeBox
+            Dim tg As TransientGeometry = gApp.TransientGeometry
+            Dim cam As Camera = gApp.ActiveView.Camera
+            Dim c As Inventor.Point = tg.CreatePoint((bx.MinPoint.X + bx.MaxPoint.X) / 2, (bx.MinPoint.Y + bx.MaxPoint.Y) / 2, (bx.MinPoint.Z + bx.MaxPoint.Z) / 2)
+            Dim d As Double = bx.MinPoint.DistanceTo(bx.MaxPoint)
+            Dim vd As Inventor.Vector = cam.Target.VectorTo(cam.Eye)
+            vd.Normalize()
+            cam.Target = c
+            cam.Eye = tg.CreatePoint(c.X + vd.X * d * 2, c.Y + vd.Y * d * 2, c.Z + vd.Z * d * 2)
+            Try
+                cam.SetExtents(d * 1.4, d * 1.4)
+            Catch
+            End Try
+            cam.Apply()
+        Catch ex As Exception
+            Log("Cannot zoom: " & ex.Message)
+        End Try
+    End Sub
+
+    ' ============================================================
+    '  BUILD RENAME PLAN
+    ' ============================================================
+    Shared Function ReadOptions() As Boolean
+        oPrefix = tPrefix.Text.Trim()
+        If oPrefix = "" Then
+            Log("Prefix not entered!")
+            Return False
+        End If
+        oSep = tSep.Text
+        oFmt = New String("0"c, CInt(nDig.Value))
+        oStart = CInt(nStart.Value)
+        oRenameTop = cTop.Checked
+        oRenameParts = cParts.Checked
+        oAsmFirst = cAsmFirst.Checked
+        oForce = cForce.Checked
+        oSkipCC = cSkipLib.Checked
+        oSkipPurch = cSkipPurch.Checked
+        oSkipRef = cSkipRef.Checked
+        oSkipGen = cSkipGen.Checked
+        oSkipPaths.Clear()
+        For Each s As String In tPath.Text.Split(";"c)
+            If s.Trim() <> "" Then oSkipPaths.Add(s.Trim())
+        Next
+        Return True
+    End Function
+
+    Shared Function BuildPlan(Optional quiet As Boolean = False) As Boolean
+        If Not ReadOptions() Then Return False
+        gQuiet = quiet
+        gItems.Clear()
+        gDone.Clear()
+
+        If oRenameTop Then
+            AddItem(gTop, 0, True, oPrefix, "")
+        Else
+            AddItem(gTop, 0, True, "", "top")
+        End If
+        gDone(gTop.FullDocumentName) = "(top)"
+
+        Dim counter As Integer = oStart - 1
+        Try
+            ProcessLevel(gTop.ComponentDefinition.Occurrences, oPrefix, counter, 1)
+        Catch ex As Exception
+            Log("ERROR scanning assembly: " & ex.Message)
+        End Try
+
+        Dim nRen As Integer = 0, nKeep As Integer = 0, nLib As Integer = 0, nPur As Integer = 0
+        Dim nRef As Integer = 0, nGen As Integer = 0, nMan As Integer = 0, nNum As Integer = 0
+        For Each it As PlanItem In gItems
+            Select Case it.Cat
+                Case "ren" : nRen += 1
+                Case "keep" : nKeep += 1
+                Case "lib" : nLib += 1
+                Case "pur" : nPur += 1
+                Case "ref" : nRef += 1
+                Case "gen" : nGen += 1
+                Case "man" : nMan += 1
+            End Select
+            If it.Level > 0 AndAlso (it.Cat = "ren" OrElse it.Cat = "keep") Then nNum += 1
+        Next
+        lblCount.Text = nNum.ToString()
+        If quiet Then
+            Log("Updated: rename " & nRen & " | keep " & nKeep & " | manual no-change " & nMan)
+        Else
+            Log("Total rows: " & gItems.Count)
+            Log("Will rename: " & nRen & " | Keep (already correct): " & nKeep)
+            Log("Skipped: library " & nLib & " | Purchased " & nPur & " | Reference " & nRef & " | Inventor-generated " & nGen & " | Manual " & nMan)
+            Log("================================")
+        End If
+        Return True
+    End Function
+
+    Shared Sub AddItem(doc As Document, level As Integer, isAsm As Boolean, newPN As String, cat As String)
+        Dim it As New PlanItem()
+        it.Doc = doc : it.Level = level : it.IsAsm = isAsm
+        it.Key = doc.FullFileName
+        it.OldPN = GetPN(doc)
+        it.Cat = cat
+        it.Rename = False
+        Select Case cat
+            Case "lib" : it.NewPN = it.OldPN : it.Status = STA_LIB
+            Case "pur" : it.NewPN = it.OldPN : it.Status = STA_PUR
+            Case "ref" : it.NewPN = it.OldPN : it.Status = STA_REF
+            Case "gen" : it.NewPN = it.OldPN : it.Status = STA_GEN
+            Case "man" : it.NewPN = it.OldPN : it.Status = STA_MAN
+            Case "none" : it.NewPN = it.OldPN : it.Status = STA_NONE
+            Case "top" : it.NewPN = it.OldPN : it.Status = STA_TOP
+            Case Else
+                it.NewPN = newPN
+                If it.OldPN = newPN AndAlso Not oForce Then
+                    it.Cat = "keep" : it.Status = STA_KEEP
+                Else
+                    it.Cat = "ren" : it.Rename = True : it.Status = STA_REN
+                End If
+        End Select
+        gItems.Add(it)
+    End Sub
+
+    Shared Sub ProcessLevel(occs As ComponentOccurrences, baseNo As String, ByRef counter As Integer, level As Integer)
+        Dim passes As Integer = 1
+        If oAsmFirst Then passes = 2
+
+        For pass As Integer = 0 To passes - 1
+            For Each occ As ComponentOccurrence In occs
+                Try
+                    If occ.Suppressed Then Continue For
+                    Dim def As ComponentDefinition = occ.Definition
+                    If TypeOf def Is VirtualComponentDefinition Then Continue For
+
+                    Dim doc As Document = def.Document
+                    Dim isAsm As Boolean = (doc.DocumentType = DocumentTypeEnum.kAssemblyDocumentObject)
+                    Dim isPart As Boolean = (doc.DocumentType = DocumentTypeEnum.kPartDocumentObject)
+                    If Not (isAsm Or isPart) Then Continue For
+
+                    If oAsmFirst Then
+                        If (pass = 0) <> isAsm Then Continue For
+                    End If
+
+                    Dim key As String = doc.FullFileName
+                    Dim bom As BOMStructureEnum = def.BOMStructure
+
+                    ' Phantom: no rename, children numbered continuously within current level
+                    If isAsm AndAlso bom = BOMStructureEnum.kPhantomBOMStructure Then
+                        ProcessLevel(CType(def, AssemblyComponentDefinition).Occurrences, baseNo, counter, level)
+                        Continue For
+                    End If
+
+                    If gDone.ContainsKey(key) Then Continue For
+                    gDone(key) = ""
+
+                    ' User override: 0 = auto, 1 = force rename, 2 = force keep
+                    Dim ov As Integer = 0
+                    If gOverride.ContainsKey(key) Then ov = gOverride(key)
+
+                    Dim skipCat As String = ""
+                    Dim why As String = ""
+                    If ov = 2 Then
+                        skipCat = "man"
+                    ElseIf ov = 0 Then
+                        If oSkipPurch AndAlso bom = BOMStructureEnum.kPurchasedBOMStructure Then
+                            skipCat = "pur"
+                        ElseIf oSkipRef AndAlso bom = BOMStructureEnum.kReferenceBOMStructure Then
+                            skipCat = "ref"
+                        ElseIf oSkipGen AndAlso IsInventorGenerated(occ, doc, why) Then
+                            skipCat = "gen"
+                            If Not gQuiet Then Log("Inventor-generated: " & IO.Path.GetFileName(key) & " (" & why & ")")
+                        ElseIf oSkipCC AndAlso IsLibrary(def, doc) Then
+                            skipCat = "lib"
+                        End If
+                    End If
+                    If skipCat <> "" Then
+                        AddItem(doc, level, isAsm, "", skipCat)
+                        Continue For
+                    End If
+                    If isPart AndAlso Not oRenameParts AndAlso ov <> 1 Then
+                        AddItem(doc, level, isAsm, "", "none")
+                        Continue For
+                    End If
+
+                    counter += 1
+                    Dim newPN As String = baseNo & oSep & counter.ToString(oFmt)
+                    If gCustom.ContainsKey(key) Then newPN = gCustom(key)
+                    gDone(key) = newPN
+                    AddItem(doc, level, isAsm, newPN, "")
+
+                    If isAsm Then
+                        Dim c2 As Integer = oStart - 1
+                        ProcessLevel(CType(def, AssemblyComponentDefinition).Occurrences, newPN, c2, level + 1)
+                    End If
+                Catch ex As Exception
+                    Log("ERROR: " & occ.Name & " : " & ex.Message)
+                End Try
+            Next
+        Next
+    End Sub
+
+    Shared Function MatchAny(s As String, keys As String()) As Boolean
+        If s Is Nothing Then Return False
+        For Each k As String In keys
+            If k <> "" AndAlso s.IndexOf(k, StringComparison.OrdinalIgnoreCase) >= 0 Then Return True
+        Next
+        Return False
+    End Function
+
+    ' Detect parts created by Inventor (Frame Generator, Skeleton...)
+    Shared Function IsInventorGenerated(occ As ComponentOccurrence, doc As Document, ByRef why As String) As Boolean
+        why = ""
+        ' 1) Attribute Set on the file
+        Try
+            For Each a As AttributeSet In doc.AttributeSets
+                If MatchAny(a.Name, gGenAttrKeys) Then
+                    why = "file attribute: " & a.Name
+                    Return True
+                End If
+            Next
+        Catch
+        End Try
+        ' 2) Attribute Set on the occurrence
+        Try
+            For Each a As AttributeSet In occ.AttributeSets
+                If MatchAny(a.Name, gGenAttrKeys) Then
+                    why = "occurrence attribute: " & a.Name
+                    Return True
+                End If
+            Next
+        Catch
+        End Try
+        ' 3) Path / file name
+        If MatchAny(doc.FullFileName, gGenPathKeys) Then
+            why = "file path/name"
+            Return True
+        End If
+        Return False
+    End Function
+
+    Shared Function IsLibrary(def As Object, doc As Document) As Boolean
+        Try
+            If def.IsContentMember Then Return True
+        Catch
+        End Try
+        Dim p As String = doc.FullFileName
+        For Each kw As String In oSkipPaths
+            If p.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0 Then Return True
+        Next
+        Return False
+    End Function
+
+    Shared Function GetPN(doc As Document) As String
+        Try
+            Return CStr(doc.PropertySets.Item("Design Tracking Properties").Item("Part Number").Value)
+        Catch
+            Return ""
+        End Try
+    End Function
+
+    ' ============================================================
+    '  POPULATE GRID
+    ' ============================================================
+    Shared Sub FillGrid()
+        gFilling = True
+        Try
+            grid.SuspendLayout()
+            grid.Rows.Clear()
+            For Each it As PlanItem In gItems
+                Dim lv As String
+                If it.Level = 0 Then
+                    lv = "Root (top assembly)"
+                Else
+                    lv = "Level " & (it.Level + 1)
+                End If
+                Dim tp As String = "Part"
+                If it.IsAsm Then tp = "Assembly"
+                Dim idx As Integer = grid.Rows.Add(lv, tp, it.OldPN, it.NewPN, it.Status)
+                Dim r As WF.DataGridViewRow = grid.Rows(idx)
+                r.Tag = it
+                If it.Level = 0 Then
+                    ' top assembly row: not editable
+                    r.Cells(3).ReadOnly = True
+                    r.Cells(4).ReadOnly = True
+                End If
+                If Not it.Rename Then
+                    r.DefaultCellStyle.ForeColor = DR.Color.FromArgb(150, 150, 150)
+                    r.DefaultCellStyle.BackColor = DR.Color.FromArgb(236, 236, 236)
+                End If
+            Next
+            grid.ResumeLayout()
+        Finally
+            gFilling = False
+        End Try
+    End Sub
+
+End Class
