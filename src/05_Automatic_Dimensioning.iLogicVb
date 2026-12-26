@@ -1,0 +1,710 @@
+﻿AddReference "System.Windows.Forms"
+AddReference "System.Drawing"
+Imports System.Windows.Forms
+Imports System.IO
+' ===== SMART AUTO DIM v3 (with options dialog) =====
+
+Sub Main()
+    Dim doc As Document = ThisApplication.ActiveDocument
+    If doc.DocumentType <> DocumentTypeEnum.kDrawingDocumentObject Then
+        MsgBox("Please run this rule in a Drawing file (.idw).")
+        Return
+    End If
+    Dim dDoc As DrawingDocument = doc
+
+    ' ---- Options dialog ----
+    Dim opt As Dictionary(Of String, String) = DefaultOpts()
+    LoadOpts(opt)
+    If Not ShowOptions(opt) Then Return
+    If GetB(opt, "save") Then SaveOpts(opt)
+
+    Dim scope As Integer = CInt(GetD(opt, "scope"))
+    Dim selViews As New List(Of DrawingView)
+    If scope = 2 Then
+        For Each o As Object In dDoc.SelectSet
+            If TypeOf o Is DrawingView Then selViews.Add(CType(o, DrawingView))
+        Next
+        If selViews.Count = 0 Then
+            MsgBox("No view selected. Please select a view, then run the rule again.")
+            Return
+        End If
+    End If
+
+    Dim cnt As Integer = 0
+    Dim tr As Transaction = ThisApplication.TransactionManager.StartTransaction(dDoc, "Auto Dim")
+    Try
+        If scope = 1 Then
+            Dim orig As Sheet = dDoc.ActiveSheet
+            For Each sh As Sheet In dDoc.Sheets
+                sh.Activate()
+                If GetB(opt, "delold") Then ClearDims(sh)
+                DimSheet(sh, opt, cnt)
+            Next
+            orig.Activate()
+        ElseIf scope = 2 Then
+            For Each sv As DrawingView In selViews
+                DimView(dDoc.ActiveSheet, sv, cnt, opt)
+            Next
+        Else
+            Dim cur As Sheet = dDoc.ActiveSheet
+            If GetB(opt, "delold") Then ClearDims(cur)
+            DimSheet(cur, opt, cnt)
+        End If
+    Catch ex As Exception
+        MsgBox("Error: " & ex.Message)
+    End Try
+    tr.End()   ' Ctrl+Z undoes everything
+
+    If GetB(opt, "report") Then MsgBox("Created " & cnt & " dimensions.")
+End Sub
+
+' =====================================================================
+'  OPTIONS: defaults, load/save, dialog
+' =====================================================================
+Function DefaultOpts() As Dictionary(Of String, String)
+    Dim d As New Dictionary(Of String, String)
+    d("scope") = "0" : d("delold") = "1" : d("skipiso") = "1" : d("skipdet") = "1"
+    d("dimh") = "1" : d("dimv") = "1" : d("mode") = "0"
+    d("hside") = "0" : d("vside") = "0"
+    d("gap") = "10" : d("step") = "9" : d("tol") = "0.1"
+    d("hole") = "1" : d("thread") = "1" : d("pitch") = "0" : d("thru") = "1" : d("depth") = "1"
+    d("usectr") = "1" : d("count") = "1"
+    d("mult") = "x" : d("sep") = " - " : d("thrutxt") = "THRU" : d("deeptxt") = "DEEP"
+    d("arc") = "1" : d("minarc") = "0" : d("arccount") = "1" : d("cmark") = "0"
+    d("save") = "1" : d("report") = "1"
+    Return d
+End Function
+
+Function SettingsPath() As String
+    Return System.IO.Path.Combine(System.Environment.GetFolderPath(System.Environment.SpecialFolder.ApplicationData), "AutoDimSettings.txt")
+End Function
+
+Sub LoadOpts(opt As Dictionary(Of String, String))
+    Try
+        Dim p As String = SettingsPath()
+        If Not System.IO.File.Exists(p) Then Return
+        For Each ln As String In System.IO.File.ReadAllLines(p)
+            Dim ix As Integer = Ln.IndexOf("=")
+            If ix > 0 Then
+                Dim k As String = Ln.Substring(0, ix)
+                If opt.ContainsKey(k) Then opt(k) = Ln.Substring(ix + 1)
+            End If
+        Next
+    Catch
+    End Try
+End Sub
+
+Sub SaveOpts(opt As Dictionary(Of String, String))
+    Try
+        Dim lines As New List(Of String)
+        For Each k As String In opt.Keys
+            lines.Add(k & "=" & opt(k))
+        Next
+        System.IO.File.WriteAllLines(SettingsPath(), lines.ToArray(), System.Text.Encoding.UTF8)
+    Catch
+    End Try
+End Sub
+
+Function GetB(opt As Dictionary(Of String, String), k As String) As Boolean
+    If opt.ContainsKey(k) Then Return opt(k) = "1"
+    Return False
+End Function
+
+Function GetD(opt As Dictionary(Of String, String), k As String) As Double
+    Dim r As Double = 0
+    If opt.ContainsKey(k) Then
+        Double.TryParse(opt(k), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, r)
+    End If
+    Return r
+End Function
+
+Function GetS(opt As Dictionary(Of String, String), k As String) As String
+    If opt.ContainsKey(k) Then Return opt(k)
+    Return ""
+End Function
+
+Function B2S(b As Boolean) As String
+    If b Then Return "1"
+    Return "0"
+End Function
+
+Function N2S(n As Decimal) As String
+    Return Convert.ToString(n, System.Globalization.CultureInfo.InvariantCulture)
+End Function
+
+' ---- Control factory helpers ----
+Function NewGroup(parent As System.Windows.Forms.Control, txt As String, x As Integer, y As Integer, w As Integer, h As Integer) As GroupBox
+    Dim g As New GroupBox()
+    g.Text = txt
+    g.Location = New System.Drawing.Point(x, y)
+    g.Size = New System.Drawing.Size(w, h)
+    parent.Controls.Add(g)
+    Return g
+End Function
+
+Function AddChk(parent As System.Windows.Forms.Control, txt As String, x As Integer, y As Integer, w As Integer, v As Boolean) As CheckBox
+    Dim c As New CheckBox()
+    c.Text = txt
+    c.Location = New System.Drawing.Point(x, y)
+    c.Size = New System.Drawing.Size(w, 22)
+    c.Checked = v
+    parent.Controls.Add(c)
+    Return c
+End Function
+
+Function AddLbl(parent As System.Windows.Forms.Control, txt As String, x As Integer, y As Integer, w As Integer) As System.Windows.Forms.Label
+    Dim l As New System.Windows.Forms.Label()
+    l.Text = txt
+    l.Location = New System.Drawing.Point(x, y + 3)
+    l.Size = New System.Drawing.Size(w, 20)
+    parent.Controls.Add(l)
+    Return l
+End Function
+
+Function AddCombo(parent As System.Windows.Forms.Control, txt As String, x As Integer, y As Integer, lw As Integer, w As Integer, items As String(), sel As Integer) As ComboBox
+    AddLbl(parent, txt, x, y, lw)
+    Dim cb As New ComboBox()
+    cb.DropDownStyle = ComboBoxStyle.DropDownList
+    cb.Location = New System.Drawing.Point(x + lw, y)
+    cb.Size = New System.Drawing.Size(w, 24)
+    For Each it As String In items
+        cb.Items.Add(it)
+    Next
+    If sel < 0 OrElse sel >= items.Length Then sel = 0
+    cb.SelectedIndex = sel
+    parent.Controls.Add(cb)
+    Return cb
+End Function
+
+Function AddNum(parent As System.Windows.Forms.Control, txt As String, x As Integer, y As Integer, lw As Integer, v As Double, mn As Double, mx As Double, dec As Integer, inc As Double) As NumericUpDown
+    AddLbl(parent, txt, x, y, lw)
+    Dim nu As New NumericUpDown()
+    nu.DecimalPlaces = dec
+    nu.Minimum = CDec(mn)
+    nu.Maximum = CDec(mx)
+    nu.Increment = CDec(inc)
+    If v < mn Then v = mn
+    If v > mx Then v = mx
+    nu.Value = CDec(v)
+    nu.Location = New System.Drawing.Point(x + lw, y)
+    nu.Size = New System.Drawing.Size(100, 24)
+    parent.Controls.Add(nu)
+    Return nu
+End Function
+
+Function AddText(parent As System.Windows.Forms.Control, txt As String, x As Integer, y As Integer, lw As Integer, v As String) As System.Windows.Forms.TextBox
+    AddLbl(parent, txt, x, y, lw)
+    Dim tb As New System.Windows.Forms.TextBox()
+    tb.Text = v
+    tb.Location = New System.Drawing.Point(x + lw, y)
+    tb.Size = New System.Drawing.Size(100, 24)
+    parent.Controls.Add(tb)
+    Return tb
+End Function
+
+Function ShowOptions(opt As Dictionary(Of String, String)) As Boolean
+    Dim frm As New System.Windows.Forms.Form()
+    frm.Text = "Smart Auto Dim - Options"
+    frm.ClientSize = New System.Drawing.Size(730, 570)
+    frm.StartPosition = FormStartPosition.CenterScreen
+    frm.FormBorderStyle = FormBorderStyle.FixedDialog
+    frm.MaximizeBox = False
+    frm.MinimizeBox = False
+
+    ' ---------- Left column ----------
+    Dim g1 As GroupBox = NewGroup(frm, "1. Scope", 10, 10, 345, 125)
+    Dim cbScope As ComboBox = AddCombo(g1, "Apply to:", 10, 22, 100, 215, New String() {"Active sheet", "All sheets", "Selected views only"}, CInt(GetD(opt, "scope")))
+    Dim chDel As CheckBox = AddChk(g1, "Delete all existing dimensions (ignored when 'Selected views' is chosen)", 10, 50, 325, GetB(opt, "delold"))
+    Dim chIso As CheckBox = AddChk(g1, "Skip isometric views", 10, 74, 325, GetB(opt, "skipiso"))
+    Dim chDet As CheckBox = AddChk(g1, "Skip detail views", 10, 98, 325, GetB(opt, "skipdet"))
+
+    Dim g2 As GroupBox = NewGroup(frm, "2. Linear dimensions", 10, 145, 345, 240)
+    Dim chH As CheckBox = AddChk(g2, "Horizontal dim", 10, 22, 150, GetB(opt, "dimh"))
+    Dim chV As CheckBox = AddChk(g2, "Vertical dim", 180, 22, 150, GetB(opt, "dimv"))
+    Dim cbMode As ComboBox = AddCombo(g2, "Dim style:", 10, 52, 100, 215, New String() {"Chain + overall", "Baseline (from first)", "Overall only"}, CInt(GetD(opt, "mode")))
+    Dim cbHs As ComboBox = AddCombo(g2, "Horizontal dim placed:", 10, 82, 110, 205, New String() {"Above view", "Below view"}, CInt(GetD(opt, "hside")))
+    Dim cbVs As ComboBox = AddCombo(g2, "Vertical dim placed:", 10, 112, 110, 205, New String() {"Left of view", "Right of view"}, CInt(GetD(opt, "vside")))
+    Dim nGap As NumericUpDown = AddNum(g2, "Row 1 offset from view (mm):", 10, 142, 200, GetD(opt, "gap"), 2, 100, 1, 1)
+    Dim nStep As NumericUpDown = AddNum(g2, "Row spacing (mm):", 10, 172, 200, GetD(opt, "step"), 2, 100, 1, 1)
+    Dim nTol As NumericUpDown = AddNum(g2, "Merge edges within < (mm):", 10, 202, 200, GetD(opt, "tol"), 0.01, 5, 2, 0.05)
+
+    Dim g5 As GroupBox = NewGroup(frm, "5. Other", 10, 395, 345, 85)
+    Dim chSave As CheckBox = AddChk(g5, "Remember options for next run", 10, 22, 325, GetB(opt, "save"))
+    Dim chRep As CheckBox = AddChk(g5, "Show result message when done", 10, 48, 325, GetB(opt, "report"))
+
+    ' ---------- Right column ----------
+    Dim g3 As GroupBox = NewGroup(frm, "3. Holes / threaded holes", 365, 10, 355, 320)
+    Dim chHole As CheckBox = AddChk(g3, "Dimension holes", 10, 22, 330, GetB(opt, "hole"))
+    Dim chThr As CheckBox = AddChk(g3, "Threaded holes: use thread name from Inventor (M4...)", 10, 48, 335, GetB(opt, "thread"))
+    Dim chPit As CheckBox = AddChk(g3, "Include thread pitch (M4x0.7)", 10, 74, 330, GetB(opt, "pitch"))
+    Dim chThru As CheckBox = AddChk(g3, "Write 'THRU' for through holes", 10, 100, 330, GetB(opt, "thru"))
+    Dim chDep As CheckBox = AddChk(g3, "Write depth for blind holes", 10, 126, 330, GetB(opt, "depth"))
+    Dim chCtr As CheckBox = AddChk(g3, "Include hole centers in chain dimensions", 10, 152, 330, GetB(opt, "usectr"))
+    Dim chCnt As CheckBox = AddChk(g3, "Count identical holes automatically", 10, 178, 330, GetB(opt, "count"))
+    Dim tMult As System.Windows.Forms.TextBox = AddText(g3, "Multiplier symbol:", 10, 208, 140, GetS(opt, "mult"))
+    Dim tSep As System.Windows.Forms.TextBox = AddText(g3, "Separator:", 10, 238, 140, GetS(opt, "sep"))
+    Dim tThru As System.Windows.Forms.TextBox = AddText(g3, "Through text:", 10, 268, 140, GetS(opt, "thrutxt"))
+    Dim tDeep As System.Windows.Forms.TextBox = AddText(g3, "Depth text:", 190, 268, 80, GetS(opt, "deeptxt"))
+    tDeep.Size = New System.Drawing.Size(70, 24)
+    tThru.Size = New System.Drawing.Size(70, 24)
+    tSep.Size = New System.Drawing.Size(70, 24)
+    tMult.Size = New System.Drawing.Size(70, 24)
+    tThru.Location = New System.Drawing.Point(110, 268)
+    tSep.Location = New System.Drawing.Point(150, 238)
+    tMult.Location = New System.Drawing.Point(150, 208)
+
+    Dim g4 As GroupBox = NewGroup(frm, "4. Arcs & center marks", 365, 340, 355, 140)
+    Dim chArc As CheckBox = AddChk(g4, "Write arc radius (R)", 10, 22, 330, GetB(opt, "arc"))
+    Dim nMinArc As NumericUpDown = AddNum(g4, "Skip R smaller than (mm):", 10, 48, 200, GetD(opt, "minarc"), 0, 1000, 1, 0.5)
+    Dim chArcCnt As CheckBox = AddChk(g4, "Merge & count arcs with same R", 10, 78, 330, GetB(opt, "arccount"))
+    Dim chMark As CheckBox = AddChk(g4, "Add center mark for holes", 10, 104, 330, GetB(opt, "cmark"))
+
+    Dim btnOk As New System.Windows.Forms.Button()
+    btnOk.Text = "Run"
+    btnOk.Location = New System.Drawing.Point(500, 520)
+    btnOk.Size = New System.Drawing.Size(100, 34)
+    btnOk.DialogResult = DialogResult.OK
+    frm.Controls.Add(btnOk)
+
+    Dim btnCancel As New System.Windows.Forms.Button()
+    btnCancel.Text = "Cancel"
+    btnCancel.Location = New System.Drawing.Point(615, 520)
+    btnCancel.Size = New System.Drawing.Size(100, 34)
+    btnCancel.DialogResult = DialogResult.Cancel
+    frm.Controls.Add(btnCancel)
+
+    frm.AcceptButton = btnOk
+    frm.CancelButton = btnCancel
+
+    If frm.ShowDialog() <> DialogResult.OK Then Return False
+
+    ' ---- Read back values ----
+    opt("scope") = cbScope.SelectedIndex.ToString()
+    opt("delold") = B2S(chDel.Checked)
+    opt("skipiso") = B2S(chIso.Checked)
+    opt("skipdet") = B2S(chDet.Checked)
+    opt("dimh") = B2S(chH.Checked)
+    opt("dimv") = B2S(chV.Checked)
+    opt("mode") = cbMode.SelectedIndex.ToString()
+    opt("hside") = cbHs.SelectedIndex.ToString()
+    opt("vside") = cbVs.SelectedIndex.ToString()
+    opt("gap") = N2S(nGap.Value)
+    opt("step") = N2S(nStep.Value)
+    opt("tol") = N2S(nTol.Value)
+    opt("hole") = B2S(chHole.Checked)
+    opt("thread") = B2S(chThr.Checked)
+    opt("pitch") = B2S(chPit.Checked)
+    opt("thru") = B2S(chThru.Checked)
+    opt("depth") = B2S(chDep.Checked)
+    opt("usectr") = B2S(chCtr.Checked)
+    opt("count") = B2S(chCnt.Checked)
+    opt("mult") = tMult.Text
+    opt("sep") = tSep.Text
+    opt("thrutxt") = tThru.Text
+    opt("deeptxt") = tDeep.Text
+    If opt("mult") = "" Then opt("mult") = "x"
+    opt("arc") = B2S(chArc.Checked)
+    opt("minarc") = N2S(nMinArc.Value)
+    opt("arccount") = B2S(chArcCnt.Checked)
+    opt("cmark") = B2S(chMark.Checked)
+    opt("save") = B2S(chSave.Checked)
+    opt("report") = B2S(chRep.Checked)
+    Return True
+End Function
+
+' =====================================================================
+'  DRAWING PROCESSING
+' =====================================================================
+Sub ClearDims(sh As Sheet)
+    Try
+        Dim gd As GeneralDimensions = sh.DrawingDimensions.GeneralDimensions
+        For i As Integer = gd.Count To 1 Step -1
+            Try
+                gd.Item(i).Delete()
+            Catch
+            End Try
+        Next
+    Catch
+    End Try
+End Sub
+
+Function IsIsoView(v As DrawingView) As Boolean
+    Try
+        Dim o As ViewOrientationTypeEnum = v.Camera.ViewOrientationType
+        If o = ViewOrientationTypeEnum.kIsoTopRightViewOrientation _
+        OrElse o = ViewOrientationTypeEnum.kIsoTopLeftViewOrientation _
+        OrElse o = ViewOrientationTypeEnum.kIsoBottomRightViewOrientation _
+        OrElse o = ViewOrientationTypeEnum.kIsoBottomLeftViewOrientation Then Return True
+    Catch
+    End Try
+    Return False
+End Function
+
+Sub DimSheet(sh As Sheet, opt As Dictionary(Of String, String), ByRef cnt As Integer)
+    For Each v As DrawingView In sh.DrawingViews
+        Dim skipIt As Boolean = False
+        If GetB(opt, "skipiso") AndAlso IsIsoView(v) Then skipIt = True
+        Try
+            If GetB(opt, "skipdet") AndAlso v.ViewType = DrawingViewTypeEnum.kDetailDrawingViewType Then skipIt = True
+        Catch
+        End Try
+        If Not skipIt Then DimView(sh, v, cnt, opt)
+    Next
+End Sub
+
+Function Snap(x As Double, tol As Double) As Double
+    Return Math.Round(Math.Round(x / tol, 0) * tol, 4)
+End Function
+
+Sub DimView(sh As Sheet, v As DrawingView, ByRef cnt As Integer, opt As Dictionary(Of String, String))
+    Dim tg As TransientGeometry = ThisApplication.TransientGeometry
+    Dim gap1 As Double = GetD(opt, "gap") / 10
+    Dim stp As Double = GetD(opt, "step") / 10
+    Dim tol As Double = Math.Max(GetD(opt, "tol") / 10, 0.001)
+    Dim mode As Integer = CInt(GetD(opt, "mode"))
+    Dim doHole As Boolean = GetB(opt, "hole")
+    Dim doArc As Boolean = GetB(opt, "arc")
+    Dim useCtr As Boolean = GetB(opt, "usectr")
+    Dim doCount As Boolean = GetB(opt, "count")
+    Dim minArc As Double = GetD(opt, "minarc") / 10
+    Dim mult As String = GetS(opt, "mult")
+
+    Dim xs As New SortedDictionary(Of Double, GeometryIntent)
+    Dim ys As New SortedDictionary(Of Double, GeometryIntent)
+
+    Dim cirC As New Dictionary(Of String, DrawingCurve)
+    Dim cirN As New Dictionary(Of String, Integer)
+    Dim cirThr As New Dictionary(Of String, String)
+    Dim cirSuf As New Dictionary(Of String, String)
+    Dim cirCenters As New HashSet(Of String)
+    Dim cirList As New List(Of DrawingCurve)
+
+    Dim arcC As New Dictionary(Of Double, DrawingCurve)
+    Dim arcN As New Dictionary(Of Double, Integer)
+    Dim arcList As New List(Of DrawingCurve)
+
+    ' ===== 1. Scan geometry =====
+    For Each cv As DrawingCurve In v.DrawingCurves
+        Try
+            Dim lt As LineTypeEnum = cv.LineType
+            If lt <> LineTypeEnum.kContinuousLineType AndAlso lt <> LineTypeEnum.kDefaultLineType Then Continue For
+
+            Select Case cv.CurveType
+                Case CurveTypeEnum.kLineSegmentCurve
+                    Dim p1 As Point2d = cv.StartPoint
+                    Dim p2 As Point2d = cv.EndPoint
+                    If Math.Abs(p1.X - p2.X) < 0.0001 AndAlso Math.Abs(p1.Y - p2.Y) > 0.001 Then
+                        Dim kx1 As Double = Snap(p1.X, tol)
+                        If Not xs.ContainsKey(kx1) Then xs.Add(kx1, sh.CreateGeometryIntent(cv, PointIntentEnum.kStartPointIntent))
+                    ElseIf Math.Abs(p1.Y - p2.Y) < 0.0001 AndAlso Math.Abs(p1.X - p2.X) > 0.001 Then
+                        Dim ky1 As Double = Snap(p1.Y, tol)
+                        If Not ys.ContainsKey(ky1) Then ys.Add(ky1, sh.CreateGeometryIntent(cv, PointIntentEnum.kStartPointIntent))
+                    End If
+
+                Case CurveTypeEnum.kCircleCurve
+                    If doHole Then cirList.Add(cv)
+
+                Case CurveTypeEnum.kCircularArcCurve
+                    If doArc Then arcList.Add(cv)
+            End Select
+        Catch
+        End Try
+    Next
+
+    ' ===== 2. Process circles (holes) =====
+    For Each cv As DrawingCurve In cirList
+        Try
+            Dim cp As Point2d = cv.CenterPoint
+            Dim kx As Double = Snap(cp.X, tol)
+            Dim ky As Double = Snap(cp.Y, tol)
+            Dim ck As String = kx & "|" & ky
+            If cirCenters.Contains(ck) Then Continue For   ' skip concentric circles
+            cirCenters.Add(ck)
+
+            Dim rad As Double = Math.Round(CType(cv.Segments.Item(1).Geometry, Circle2d).Radius, 3)
+            Dim thr As String = ""
+            Dim suf As String = ""
+            HoleDetail(cv, opt, thr, suf)
+            Dim gk As String = rad & "|" & thr & "|" & suf
+            If Not doCount Then gk = gk & "|" & kx & "|" & ky
+            If cirC.ContainsKey(gk) Then
+                cirN(gk) += 1
+            Else
+                cirC.Add(gk, cv)
+                cirN.Add(gk, 1)
+                cirThr.Add(gk, thr)
+                cirSuf.Add(gk, suf)
+            End If
+
+            If useCtr Then
+                If Not xs.ContainsKey(kx) Then xs.Add(kx, sh.CreateGeometryIntent(cv, PointIntentEnum.kCenterPointIntent))
+                If Not ys.ContainsKey(ky) Then ys.Add(ky, sh.CreateGeometryIntent(cv, PointIntentEnum.kCenterPointIntent))
+            End If
+
+            If GetB(opt, "cmark") Then
+                Try
+                    sh.DrawingAnnotations.CenterMarks.Add(sh.CreateGeometryIntent(cv, PointIntentEnum.kCenterPointIntent))
+                Catch
+                End Try
+            End If
+        Catch
+        End Try
+    Next
+
+    ' ===== 3. Process arcs =====
+    For Each cv As DrawingCurve In arcList
+        Try
+            Dim cp As Point2d = cv.CenterPoint
+            Dim ck As String = Snap(cp.X, tol) & "|" & Snap(cp.Y, tol)
+            If cirCenters.Contains(ck) Then Continue For   ' skip concentric arcs (thread illusion lines)
+            Dim rad As Double = Math.Round(CType(cv.Segments.Item(1).Geometry, Arc2d).Radius, 3)
+            If rad < minArc Then Continue For
+            Dim ak As Double = rad
+            If Not doCount Then ak = rad + arcC.Count * 0.0000001
+            If arcC.ContainsKey(ak) Then
+                arcN(ak) += 1
+            Else
+                arcC.Add(ak, cv)
+                arcN.Add(ak, 1)
+            End If
+        Catch
+        End Try
+    Next
+
+    ' ===== 4. Horizontal / vertical dimensions =====
+    If mode <= 2 Then
+        If GetB(opt, "dimh") Then
+            Dim yBase As Double = v.Top + gap1
+            Dim yDir As Double = 1
+            If CInt(GetD(opt, "hside")) = 1 Then
+                yBase = v.Top - v.Height - gap1
+                yDir = -1
+            End If
+            AddChain(sh, tg, xs, True, yBase, yDir, stp, mode, cnt)
+        End If
+        If GetB(opt, "dimv") Then
+            Dim xBase As Double = v.Left - gap1
+            Dim xDir As Double = -1
+            If CInt(GetD(opt, "vside")) = 1 Then
+                xBase = v.Left + v.Width + gap1
+                xDir = 1
+            End If
+            AddChain(sh, tg, ys, False, xBase, xDir, stp, mode, cnt)
+        End If
+    End If
+
+    ' ===== 5. Holes: count x (Ø or thread) - THRU / DEEP =====
+    Dim kk As Integer = 0
+    For Each hk As String In cirC.Keys
+        Try
+            Dim hc As DrawingCurve = cirC(hk)
+            Dim rr As Double = CDbl(hk.Split("|"c)(0))
+            Dim ang As Double = (45 + kk * 35) * Math.PI / 180
+            Dim dd As Double = rr + 0.8
+            Dim tp As Point2d = tg.CreatePoint2d(hc.CenterPoint.X + dd * Math.Cos(ang), hc.CenterPoint.Y + dd * Math.Sin(ang))
+            Dim dm As DiameterGeneralDimension = sh.DrawingDimensions.GeneralDimensions.AddDiameter(tp, sh.CreateGeometryIntent(hc))
+
+            Dim pre As String = ""
+            If cirN(hk) > 1 Then pre = cirN(hk) & mult
+            SetHoleText(dm, pre, cirThr(hk), cirSuf(hk))
+            cnt += 1
+        Catch
+        End Try
+        kk += 1
+    Next
+
+    ' ===== 6. Arc radius =====
+    kk = 0
+    For Each ar As Double In arcC.Keys
+        Try
+            Dim ac As DrawingCurve = arcC(ar)
+            Dim rr As Double = Math.Round(ar, 3)
+            Dim ang As Double = (225 + kk * 35) * Math.PI / 180
+            Dim dd As Double = rr + 0.8
+            Dim tp As Point2d = tg.CreatePoint2d(ac.CenterPoint.X + dd * Math.Cos(ang), ac.CenterPoint.Y + dd * Math.Sin(ang))
+            Dim rd As RadiusGeneralDimension = sh.DrawingDimensions.GeneralDimensions.AddRadius(tp, sh.CreateGeometryIntent(ac))
+            If arcN(ar) > 1 Then rd.Text.FormattedText = arcN(ar) & mult & rd.Text.FormattedText
+            cnt += 1
+        Catch
+        End Try
+        kk += 1
+    Next
+End Sub
+
+' Create rows of evenly spaced dimensions along one direction
+Sub AddChain(sh As Sheet, tg As TransientGeometry, dict As SortedDictionary(Of Double, GeometryIntent), horizontal As Boolean, basePos As Double, dirn As Double, stp As Double, mode As Integer, ByRef cnt As Integer)
+    If dict.Count < 2 Then Return
+    Dim Keys As New List(Of Double)(dict.Keys)
+    Dim n As Integer = Keys.Count
+    Dim dt As DimensionTypeEnum = DimensionTypeEnum.kVerticalDimensionType
+    If horizontal Then dt = DimensionTypeEnum.kHorizontalDimensionType
+
+    If mode = 0 Then
+        Dim rowNo As Integer = 0
+        If n > 2 Then
+            For i As Integer = 0 To n - 2
+                AddLin(sh, MakeTp(tg, horizontal, (keys(i) + keys(i + 1)) / 2, basePos), dict(keys(i)), dict(keys(i + 1)), dt, cnt)
+            Next
+            rowNo = 1
+        End If
+        AddLin(sh, MakeTp(tg, horizontal, (keys(0) + keys(n - 1)) / 2, basePos + dirn * rowNo * stp), dict(keys(0)), dict(keys(n - 1)), dt, cnt)
+    ElseIf mode = 1 Then
+        For i As Integer = 1 To n - 1
+            AddLin(sh, MakeTp(tg, horizontal, (keys(0) + keys(i)) / 2, basePos + dirn * (i - 1) * stp), dict(keys(0)), dict(keys(i)), dt, cnt)
+        Next
+    Else
+        AddLin(sh, MakeTp(tg, horizontal, (keys(0) + keys(n - 1)) / 2, basePos), dict(keys(0)), dict(keys(n - 1)), dt, cnt)
+    End If
+End Sub
+
+Function MakeTp(tg As TransientGeometry, horizontal As Boolean, along As Double, offs As Double) As Point2d
+    If horizontal Then Return tg.CreatePoint2d(along, offs)
+    Return tg.CreatePoint2d(offs, along)
+End Function
+
+Sub AddLin(sh As Sheet, tp As Point2d, a As GeometryIntent, b As GeometryIntent, t As DimensionTypeEnum, ByRef cnt As Integer)
+    Try
+        sh.DrawingDimensions.GeneralDimensions.AddLinear(tp, a, b, t)
+        cnt += 1
+    Catch
+    End Try
+End Sub
+
+' Text for a diameter dimension
+'  - Threaded hole : [count]x + thread name + suffix   (drop the Ø tap drill value)
+'  - Plain hole    : [count]x + Ø (automatic) + suffix (keep Inventor's Ø value)
+Sub SetHoleText(dm As DiameterGeneralDimension, pre As String, thread As String, suffix As String)
+    If thread <> "" Then
+        Dim txt As String = pre & thread & suffix
+        dm.Text.FormattedText = txt
+        ' If Inventor still shows the Ø symbol / original value, hide the value and re-assign
+        Try
+            Dim shown As String = dm.Text.Text
+            If shown.IndexOf(thread) < 0 OrElse shown.IndexOf(ChrW(216)) >= 0 Then
+                dm.HideValue = True
+                dm.Text.FormattedText = txt
+            End If
+        Catch
+        End Try
+    Else
+        dm.Text.FormattedText = pre & dm.Text.FormattedText & suffix
+    End If
+End Sub
+
+' Analyze a hole from the model: threaded? through? depth?
+Sub HoleDetail(cv As DrawingCurve, opt As Dictionary(Of String, String), ByRef thread As String, ByRef suffix As String)
+    thread = ""
+    suffix = ""
+    Dim sep As String = GetS(opt, "sep")
+    Try
+        Dim e As Object = cv.ModelGeometry
+        Dim cyl As Object = Nothing
+        For Each f As Object In e.Faces
+            Try
+                If f.SurfaceType = SurfaceTypeEnum.kCylinderSurface Then
+                    cyl = f
+                    Exit For
+                End If
+            Catch
+            End Try
+        Next
+        If cyl Is Nothing Then Return
+
+        Dim feat As Object = cyl.CreatedByFeature
+        If feat Is Nothing Then Return
+
+        Dim isHoleFeat As Boolean = False
+        Dim isCut As Boolean = False
+        Dim tapped As Boolean = False
+
+        Try
+            tapped = CBool(feat.Tapped)
+            isHoleFeat = True
+            isCut = True
+        Catch
+        End Try
+
+        If Not isHoleFeat Then
+            Try
+                If CInt(feat.Definition.Operation) = CInt(PartFeatureOperationEnum.kCutOperation) Then isCut = True
+            Catch
+            End Try
+        End If
+        If Not isCut Then Return   ' cylindrical boss, not a hole
+
+        ' Thread from Inventor
+        If tapped AndAlso GetB(opt, "thread") Then
+            Try
+                Dim td As String = CStr(feat.TapInfo.ThreadDesignation)
+                If Not GetB(opt, "pitch") Then
+                    Dim ix As Integer = td.IndexOf("x")
+                    If ix > 0 Then td = td.Substring(0, ix)   ' M5x0.8 -> M5
+                End If
+                thread = td.Trim()
+            Catch
+            End Try
+        End If
+
+        ' Extent
+        Dim ext As Object = Nothing
+        Try
+            ext = feat.Extent
+        Catch
+        End Try
+        If ext Is Nothing Then
+            Try
+                ext = feat.Definition.Extent
+            Catch
+            End Try
+        End If
+
+        Dim isThru As Boolean = False
+        Dim depth As Double = -1
+        If ext IsNot Nothing Then
+            Try
+                Dim t As Integer = CInt(ext.Type)
+                If t = CInt(ObjectTypeEnum.kThroughAllExtentObject) OrElse t = CInt(ObjectTypeEnum.kToNextExtentObject) Then
+                    isThru = True
+                ElseIf t = CInt(ObjectTypeEnum.kDistanceExtentObject) Then
+                    depth = Math.Abs(CDbl(ext.Distance.Value))
+                End If
+            Catch
+            End Try
+        End If
+
+        If Not isThru Then
+            If OpenBothEnds(cyl) Then isThru = True
+        End If
+
+        If isThru Then
+            If GetB(opt, "thru") Then suffix = sep & GetS(opt, "thrutxt")
+        ElseIf GetB(opt, "depth") AndAlso depth > 0 Then
+            suffix = sep & GetS(opt, "deeptxt") & " " & Math.Round(depth * 10, 1).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)
+        End If
+    Catch
+    End Try
+End Sub
+
+' Through hole: both ends open, no bottom face or drill cone
+Function OpenBothEnds(cyl As Object) As Boolean
+    Dim n As Integer = 0
+    Try
+        For Each ed As Object In cyl.Edges
+            Dim gt As Integer = CInt(ed.GeometryType)
+            If gt = CInt(CurveTypeEnum.kCircleCurve) OrElse gt = CInt(CurveTypeEnum.kCircularArcCurve) Then
+                n += 1
+                For Each f2 As Object In ed.Faces
+                    Dim st As Integer = CInt(f2.SurfaceType)
+                    If st = CInt(SurfaceTypeEnum.kPlaneSurface) Then
+                        If f2.Loops.Count = 1 Then Return False
+                    ElseIf st = CInt(SurfaceTypeEnum.kConeSurface) Then
+                        If f2.Edges.Count = 1 Then Return False
+                    End If
+                Next
+            End If
+        Next
+    Catch
+        Return False
+    End Try
+    Return n >= 2
+End Function
