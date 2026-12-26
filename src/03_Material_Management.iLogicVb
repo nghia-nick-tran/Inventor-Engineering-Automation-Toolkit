@@ -1,0 +1,381 @@
+﻿AddReference "System.Drawing.Primitives"
+AddReference "System.Drawing.Common"
+AddReference "System.Windows.Forms"
+Imports Inventor
+Imports System.Windows.Forms
+Imports System.Drawing
+Imports System.Collections.Generic
+
+'==========================================================
+' iLogic External Rule: Change material + surface treatment per sheet
+' - Part     : 1 row
+' - Assembly : 1 row per unique Part
+' - Drawing  : list ALL sheets, 1 row per part in each sheet (with image)
+' Table columns: Sheet | Image | Part name | Type | Material | Surface treatment
+'==========================================================
+
+Sub Main()
+    Dim doc As Document = ThisDoc.Document
+
+    If Not (TypeOf doc Is PartDocument OrElse TypeOf doc Is AssemblyDocument OrElse TypeOf doc Is DrawingDocument) Then
+        MessageBox.Show("Unsupported document type!", "Notice")
+        Exit Sub
+    End If
+
+    ' ----- Selection lists -----
+    Dim vatlieuList As New List(Of String) From {"CT3", "Q355B", "SUS 201", "SUS 304", "Aluminum 6061", "PU", "POM", "Bakelite", "SUJ 2", "S45C","C45", "SS400"}
+    Dim xlbmList As New List(Of String) From {"Sơn RAL10113", "Mạ Kẽm", "Mạ Crom", "Mạ Niken", "ANOT", "Không"}
+
+    ' ----- Collect data -----
+    Dim items As New List(Of RowData)
+    CollectItems(doc, items)
+
+    If items.Count = 0 Then
+        MessageBox.Show("No parts found to process.", "Notice")
+        Exit Sub
+    End If
+
+    ' Add existing materials / surface treatments not yet in the list
+    Dim vlAll As New List(Of String)(vatlieuList)
+    Dim bmAll As New List(Of String)(xlbmList)
+    For Each it As RowData In items
+        If it.Doc Is Nothing Then Continue For
+        If Not vlAll.Contains(it.OrigMat) Then vlAll.Add(it.OrigMat)
+        If Not bmAll.Contains(it.OrigSurf) Then bmAll.Add(it.OrigSurf)
+    Next
+
+    ' ================= FORM =================
+    Dim frm As New Form()
+    frm.Text = "Material & surface treatment per sheet"
+    frm.Width = 1050
+    frm.Height = 680
+    frm.StartPosition = FormStartPosition.CenterScreen
+    frm.MinimumSize = New Size(900, 500)
+
+    ' ----- Top panel: bulk apply -----
+    Dim pnlTop As New Panel() With {.Dock = DockStyle.Top, .Height = 100}
+    Dim grp As New GroupBox() With {.Text = "Bulk apply", .Dock = DockStyle.Fill}
+    pnlTop.Controls.Add(grp)
+
+    Dim lblB1 As New Label() With {.Text = "Material:", .Left = 15, .Top = 28, .AutoSize = True}
+    Dim cboBulkVL As New ComboBox() With {.Left = 80, .Top = 24, .Width = 170, .DropDownStyle = ComboBoxStyle.DropDownList}
+    cboBulkVL.Items.Add(Cfg.KEEP)
+    For Each v In vlAll
+        If v <> "" Then cboBulkVL.Items.Add(v)
+    Next
+    cboBulkVL.SelectedIndex = 0
+
+    Dim lblB2 As New Label() With {.Text = "Surface treatment:", .Left = 270, .Top = 28, .AutoSize = True}
+    Dim cboBulkBM As New ComboBox() With {.Left = 360, .Top = 24, .Width = 170, .DropDownStyle = ComboBoxStyle.DropDownList}
+    cboBulkBM.Items.Add(Cfg.KEEP)
+    For Each b In bmAll
+        If b <> "" Then cboBulkBM.Items.Add(b)
+    Next
+    cboBulkBM.SelectedIndex = 0
+
+    Dim btnApplyAll As New Button() With {.Text = "Apply to ALL rows", .Left = 550, .Top = 20, .Width = 150, .Height = 30}
+    Dim btnApplySel As New Button() With {.Text = "Apply to SELECTED rows", .Left = 710, .Top = 20, .Width = 180, .Height = 30}
+    Dim btnSelActive As New Button() With {.Text = "Select rows of current sheet", .Left = 15, .Top = 60, .Width = 190, .Height = 28}
+    Dim btnSelAll As New Button() With {.Text = "Select all", .Left = 215, .Top = 60, .Width = 100, .Height = 28}
+    Dim lblHint As New Label() With {.Text = "Hold Ctrl/Shift to select multiple rows. ""(Keep)"" = leave that item unchanged.", .Left = 330, .Top = 66, .AutoSize = True, .ForeColor = System.Drawing.Color.DimGray}
+
+    grp.Controls.AddRange(New Control() {lblB1, cboBulkVL, lblB2, cboBulkBM, btnApplyAll, btnApplySel, btnSelActive, btnSelAll, lblHint})
+
+    ' ----- Grid -----
+    Dim grid As New DataGridView()
+    grid.Dock = DockStyle.Fill
+    grid.AllowUserToAddRows = False
+    grid.AllowUserToDeleteRows = False
+    grid.RowHeadersVisible = False
+    grid.SelectionMode = DataGridViewSelectionMode.FullRowSelect
+    grid.MultiSelect = True
+    grid.EditMode = DataGridViewEditMode.EditOnEnter
+    grid.RowTemplate.Height = 72
+    grid.BackgroundColor = System.Drawing.Color.White
+    grid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize
+
+    Dim colSheet As New DataGridViewTextBoxColumn() With {.Name = "colSheet", .HeaderText = "Sheet", .Width = 90, .ReadOnly = True}
+    Dim colImg As New DataGridViewImageColumn() With {.Name = "colImg", .HeaderText = "Image", .Width = 90, .ImageLayout = DataGridViewImageCellLayout.Zoom, .ReadOnly = True}
+    colImg.DefaultCellStyle.NullValue = Nothing
+    Dim colName As New DataGridViewTextBoxColumn() With {.Name = "colName", .HeaderText = "Part name", .Width = 260, .ReadOnly = True}
+    Dim colKind As New DataGridViewTextBoxColumn() With {.Name = "colKind", .HeaderText = "Type", .Width = 60, .ReadOnly = True}
+    Dim colVL As New DataGridViewComboBoxColumn() With {.Name = "colVL", .HeaderText = "Material", .Width = 190, .FlatStyle = FlatStyle.Flat}
+    Dim colBM As New DataGridViewComboBoxColumn() With {.Name = "colBM", .HeaderText = "Surface treatment", .Width = 190, .FlatStyle = FlatStyle.Flat}
+    For Each v In vlAll
+        colVL.Items.Add(v)
+    Next
+    For Each b In bmAll
+        colBM.Items.Add(b)
+    Next
+    grid.Columns.AddRange(New DataGridViewColumn() {colSheet, colImg, colName, colKind, colVL, colBM})
+    colName.AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill
+
+    ' Populate data
+    For Each it As RowData In items
+        Dim img As Image = Nothing
+        Dim nm As String = "(Sheet has no view)"
+        Dim kind As String = ""
+        If it.Doc IsNot Nothing Then
+            img = GetThumb(it.Doc)
+            nm = System.IO.Path.GetFileName(it.Doc.FullFileName)
+            If nm = "" Then nm = it.Doc.DisplayName
+            kind = "Part"
+        End If
+        Dim idx As Integer = grid.Rows.Add(it.SheetName, img, nm, kind, it.OrigMat, it.OrigSurf)
+        Dim r As DataGridViewRow = grid.Rows(idx)
+        r.Tag = it
+        If it.Doc Is Nothing Then
+            r.ReadOnly = True
+            r.DefaultCellStyle.BackColor = System.Drawing.Color.WhiteSmoke
+            r.DefaultCellStyle.ForeColor = System.Drawing.Color.Gray
+        End If
+    Next
+
+    AddHandler grid.CurrentCellDirtyStateChanged, Sub(s, e)
+                                                      If grid.IsCurrentCellDirty Then
+                                                          grid.CommitEdit(DataGridViewDataErrorContexts.Commit)
+                                                      End If
+                                                  End Sub
+    AddHandler grid.DataError, Sub(s, e)
+                                   e.ThrowException = False
+                               End Sub
+
+    ' ----- Bottom panel: OK / Cancel -----
+    Dim pnlBottom As New Panel() With {.Dock = DockStyle.Bottom, .Height = 55}
+    Dim btnOK As New Button() With {.Text = "Apply", .Width = 120, .Height = 32, .Anchor = AnchorStyles.Top Or AnchorStyles.Right, .DialogResult = DialogResult.OK}
+    Dim btnCancel As New Button() With {.Text = "Cancel", .Width = 90, .Height = 32, .Anchor = AnchorStyles.Top Or AnchorStyles.Right, .DialogResult = DialogResult.Cancel}
+    btnOK.Left = pnlBottom.Width - 240
+    btnCancel.Left = pnlBottom.Width - 110
+    btnOK.Top = 10
+    btnCancel.Top = 10
+    pnlBottom.Controls.Add(btnOK)
+    pnlBottom.Controls.Add(btnCancel)
+    frm.AcceptButton = btnOK
+    frm.CancelButton = btnCancel
+
+    frm.Controls.Add(grid)
+    frm.Controls.Add(pnlTop)
+    frm.Controls.Add(pnlBottom)
+    grid.BringToFront()
+
+    ' ----- Button events -----
+    AddHandler btnApplyAll.Click, Sub(s, e)
+                                      Dim Rows As New List(Of DataGridViewRow)
+                                      For Each r As DataGridViewRow In grid.Rows
+                                          Rows.Add(r)
+                                      Next
+                                      ApplyBulk(Rows, cboBulkVL.SelectedItem.ToString(), cboBulkBM.SelectedItem.ToString())
+                                  End Sub
+    AddHandler btnApplySel.Click, Sub(s, e)
+                                      Dim Rows As New List(Of DataGridViewRow)
+                                      For Each r As DataGridViewRow In grid.SelectedRows
+                                          Rows.Add(r)
+                                      Next
+                                      If Rows.Count = 0 Then
+                                          MessageBox.Show("No rows selected.", "Notice")
+                                          Exit Sub
+                                      End If
+                                      ApplyBulk(Rows, cboBulkVL.SelectedItem.ToString(), cboBulkBM.SelectedItem.ToString())
+                                  End Sub
+    AddHandler btnSelAll.Click, Sub(s, e)
+                                    grid.SelectAll()
+                                End Sub
+    AddHandler btnSelActive.Click, Sub(s, e)
+                                       grid.ClearSelection()
+                                       For Each r As DataGridViewRow In grid.Rows
+                                           Dim d As RowData = CType(r.Tag, RowData)
+                                           If d.IsActive Then r.Selected = True
+                                       Next
+                                   End Sub
+
+    If frm.ShowDialog() <> DialogResult.OK Then Exit Sub
+    grid.EndEdit()
+
+    ' ================= APPLY =================
+    Dim countChanged As Integer = 0
+    Dim processed As New HashSet(Of String)   ' avoid processing a file multiple times; later row wins
+    Dim lastValues As New Dictionary(Of String, String())
+
+    For Each r As DataGridViewRow In grid.Rows
+        Dim d As RowData = CType(r.Tag, RowData)
+        If d.Doc Is Nothing Then Continue For
+        Dim newVL As String = CStr(r.Cells("colVL").Value)
+        Dim newBM As String = CStr(r.Cells("colBM").Value)
+        lastValues(d.Doc.FullDocumentName) = New String() {newVL, newBM, d.OrigMat, d.OrigSurf}
+    Next
+
+    For Each r As DataGridViewRow In grid.Rows
+        Dim d As RowData = CType(r.Tag, RowData)
+        If d.Doc Is Nothing Then Continue For
+        Dim key As String = d.Doc.FullDocumentName
+        If processed.Contains(key) Then Continue For
+        processed.Add(key)
+
+        Dim v As String() = lastValues(key)
+        Dim matArg As String = Nothing
+        Dim bmArg As String = Nothing
+        If v(0) <> v(2) AndAlso v(0) <> "" Then matArg = v(0)
+        If v(1) <> v(3) Then bmArg = v(1)
+        If matArg Is Nothing AndAlso bmArg Is Nothing Then Continue For
+
+        SetMaterialForPart(CType(d.Doc, PartDocument), matArg, bmArg)
+        countChanged += 1
+    Next
+
+    MessageBox.Show("Updated " & countChanged & " Part(s).", "Done")
+End Sub
+
+'------------------------------------------
+' Bulk apply to grid rows (not yet written to model)
+Sub ApplyBulk(Rows As List(Of DataGridViewRow), vl As String, bm As String)
+    For Each r As DataGridViewRow In Rows
+        Dim d As RowData = CType(r.Tag, RowData)
+        If d.Doc Is Nothing Then Continue For
+        If vl <> Cfg.KEEP Then r.Cells("colVL").Value = vl
+        If bm <> Cfg.KEEP Then r.Cells("colBM").Value = bm
+    Next
+End Sub
+
+'------------------------------------------
+Sub CollectItems(doc As Document, items As List(Of RowData))
+    If TypeOf doc Is PartDocument Then
+        AddPart(items, "Part", False, CType(doc, PartDocument))
+
+    ElseIf TypeOf doc Is AssemblyDocument Then
+        Dim seen As New HashSet(Of String)
+        WalkAssembly(CType(doc, AssemblyDocument), "Assembly", False, items, seen)
+
+    ElseIf TypeOf doc Is DrawingDocument Then
+        Dim drw As DrawingDocument = CType(doc, DrawingDocument)
+        Dim activeName As String = drw.ActiveSheet.Name
+        For Each sh As Sheet In drw.Sheets
+            Dim isActive As Boolean = (sh.Name = activeName)
+            Dim seen As New HashSet(Of String)
+            Dim before As Integer = items.Count
+            For Each vw As DrawingView In sh.DrawingViews
+                Dim refDoc As Document = Nothing
+                Try
+                    refDoc = vw.ReferencedDocumentDescriptor.ReferencedDocument
+                Catch
+                End Try
+                If refDoc Is Nothing Then Continue For
+                If TypeOf refDoc Is PartDocument Then
+                    If seen.Add(refDoc.FullDocumentName) Then
+                        AddPart(items, sh.Name, isActive, CType(refDoc, PartDocument))
+                    End If
+                ElseIf TypeOf refDoc Is AssemblyDocument Then
+                    WalkAssembly(CType(refDoc, AssemblyDocument), sh.Name, isActive, items, seen)
+                End If
+            Next
+            ' Sheet with no parts -> still list it (gray row)
+            If items.Count = before Then
+                Dim empty As New RowData()
+                empty.SheetName = sh.Name
+                empty.IsActive = isActive
+                items.Add(empty)
+            End If
+        Next
+    End If
+End Sub
+
+Sub WalkAssembly(asmDoc As AssemblyDocument, sheetName As String, isActive As Boolean, items As List(Of RowData), seen As HashSet(Of String))
+    For Each occ As ComponentOccurrence In asmDoc.ComponentDefinition.Occurrences
+        WalkOccurrence(occ, sheetName, isActive, items, seen)
+    Next
+End Sub
+
+Sub WalkOccurrence(occ As ComponentOccurrence, sheetName As String, isActive As Boolean, items As List(Of RowData), seen As HashSet(Of String))
+    Try
+        If occ.Suppressed Then Exit Sub
+        Dim refDoc As Document = occ.Definition.Document
+        If TypeOf refDoc Is PartDocument Then
+            If seen.Add(refDoc.FullDocumentName) Then
+                AddPart(items, sheetName, isActive, CType(refDoc, PartDocument))
+            End If
+        ElseIf TypeOf refDoc Is AssemblyDocument Then
+            For Each subOcc As ComponentOccurrence In CType(refDoc, AssemblyDocument).ComponentDefinition.Occurrences
+                WalkOccurrence(subOcc, sheetName, isActive, items, seen)
+            Next
+        End If
+    Catch
+        ' Skip broken / virtual components
+    End Try
+End Sub
+
+Sub AddPart(items As List(Of RowData), sheetName As String, isActive As Boolean, p As PartDocument)
+    Dim it As New RowData()
+    it.Doc = p
+    it.SheetName = If(isActive, sheetName & " ◄", sheetName)
+    it.IsActive = isActive
+    it.OrigMat = ""
+    it.OrigSurf = ""
+    Try
+        it.OrigMat = p.ComponentDefinition.Material.Name
+    Catch
+    End Try
+    Try
+        it.OrigSurf = CStr(p.PropertySets.Item("Summary Information").Item("Keywords").Value)
+    Catch
+    End Try
+    items.Add(it)
+End Sub
+
+'------------------------------------------
+' matName / surfaceName = Nothing means "leave that item unchanged"
+Sub SetMaterialForPart(partDoc As PartDocument, matName As String, surfaceName As String)
+    Try
+        If matName IsNot Nothing Then
+            Dim mats As Materials = partDoc.Materials
+            Dim mat As Material = Nothing
+            Try
+                mat = mats.Item(matName)
+            Catch
+                Dim baseMat As Material = mats.Item("Generic")
+                mat = baseMat.Copy(matName)
+                mat.Name = matName
+            End Try
+            partDoc.ComponentDefinition.Material = mat
+        End If
+        If surfaceName IsNot Nothing Then
+            partDoc.PropertySets.Item("Summary Information").Item("Keywords").Value = surfaceName
+        End If
+    Catch ex As Exception
+        MessageBox.Show("Part: " & partDoc.DisplayName & vbCrLf &
+                        "Cannot assign: " & ex.Message, "Error")
+    End Try
+End Sub
+
+'------------------------------------------
+Function GetThumb(d As Document) As Image
+    Try
+        Dim o As Object = d
+        Dim pic As Object = o.Thumbnail
+        Return PicConv.ToImage(pic)
+    Catch
+        Return Nothing
+    End Try
+End Function
+
+'------------------------------------------
+Public Class RowData
+    Public Doc As Document
+    Public SheetName As String
+    Public IsActive As Boolean
+    Public OrigMat As String
+    Public OrigSurf As String
+End Class
+
+' Convert IPictureDisp (Inventor Thumbnail) to System.Drawing.Image
+Public Class PicConv
+    Inherits AxHost
+    Private Sub New()
+        MyBase.New("")
+    End Sub
+    Public Shared Function ToImage(pic As Object) As Image
+        Return CType(AxHost.GetPictureFromIPicture(pic), Image)
+    End Function
+End Class
+
+Public Class Cfg
+    Public Const KEEP As String = "(Keep)"
+End Class
