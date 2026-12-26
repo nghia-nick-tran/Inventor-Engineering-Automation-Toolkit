@@ -1,0 +1,212 @@
+﻿AddReference "System.Windows.Forms"
+AddReference "System.Drawing"
+Imports System.Windows.Forms
+Imports System.Drawing
+Imports System.IO
+
+Sub Main()
+    Dim doc As Document = ThisApplication.ActiveDocument
+    If doc.DocumentType <> DocumentTypeEnum.kDrawingDocumentObject Then
+        MessageBox.Show("Please run this rule in a Drawing file (.idw / .dwg).")
+        Return
+    End If
+    Dim dDoc As DrawingDocument = doc
+    Dim originalSheet As Sheet = dDoc.ActiveSheet
+
+    ' ===== 1. Capture thumbnail of each sheet =====
+    Dim tmpDir As String = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "SheetThumbs_" & Guid.NewGuid().ToString("N"))
+    Directory.CreateDirectory(tmpDir)
+
+    Dim names As New List(Of String)
+    Dim infos As New List(Of String)
+    Dim images As New List(Of System.Drawing.Image)
+
+    Dim idx As Integer = 0
+    For Each sh As Sheet In dDoc.Sheets
+        idx += 1
+        Dim info As String = ""
+        Try
+            If sh.DrawingViews.Count > 0 Then
+                info = sh.DrawingViews(1).ReferencedDocumentDescriptor.DisplayName
+            End If
+        Catch
+        End Try
+
+        Dim img As System.Drawing.Image = Nothing
+        Try
+            sh.Activate()
+            ThisApplication.ActiveView.Fit()
+            ThisApplication.ActiveView.Update()
+            Dim f As String = System.IO.Path.Combine(tmpDir, idx & ".png")
+            ThisApplication.ActiveView.SaveAsBitmap(f, 480, 340)
+            Using tmp As New System.Drawing.Bitmap(f)
+                img = New System.Drawing.Bitmap(tmp)   ' copy to release file lock
+            End Using
+        Catch
+        End Try
+
+        names.Add(sh.Name)
+        infos.Add(info)
+        images.Add(img)
+    Next
+
+    ' Return to the original active sheet
+    Try
+        originalSheet.Activate()
+    Catch
+    End Try
+    Try
+        Directory.Delete(tmpDir, True)
+    Catch
+    End Try
+
+    ' ===== 2. Build UI =====
+    Dim frm As New System.Windows.Forms.Form()
+    frm.Text = "Sheet overview - check the sheets you want to delete (" & names.Count & " sheets)"
+    frm.Size = New System.Drawing.Size(1300, 800)
+    frm.StartPosition = FormStartPosition.CenterScreen
+
+    Dim flow As New FlowLayoutPanel()
+    flow.Dock = DockStyle.Fill
+    flow.AutoScroll = True
+    flow.BackColor = System.Drawing.Color.FromArgb(240, 240, 240)
+    frm.Controls.Add(flow)
+
+    Dim bottom As New Panel()
+    bottom.Dock = DockStyle.Bottom
+    bottom.Height = 50
+    frm.Controls.Add(bottom)
+
+    Dim checks As New List(Of CheckBox)
+    Dim tip As New ToolTip()
+
+    For i As Integer = 0 To names.Count - 1
+        Dim card As New Panel()
+        card.Size = New System.Drawing.Size(235, 215)
+        card.BackColor = System.Drawing.Color.White
+        card.BorderStyle = BorderStyle.FixedSingle
+        card.Margin = New Padding(6)
+
+        Dim cb As New CheckBox()
+        cb.Text = (i + 1) & ". " & names(i)
+        cb.Font = New System.Drawing.Font("Segoe UI", 9, System.Drawing.FontStyle.Bold)
+        cb.Location = New System.Drawing.Point(6, 6)
+        cb.Size = New System.Drawing.Size(220, 22)
+        cb.Tag = names(i)
+        checks.Add(cb)
+        card.Controls.Add(cb)
+
+        Dim lbl As New System.Windows.Forms.Label()
+        lbl.Text = infos(i)
+        lbl.ForeColor = System.Drawing.Color.Gray
+        lbl.AutoEllipsis = True
+        lbl.Location = New System.Drawing.Point(8, 30)
+        lbl.Size = New System.Drawing.Size(215, 18)
+        card.Controls.Add(lbl)
+
+        Dim pb As New PictureBox()
+        pb.Location = New System.Drawing.Point(6, 52)
+        pb.Size = New System.Drawing.Size(221, 156)
+        pb.SizeMode = PictureBoxSizeMode.Zoom
+        pb.Image = images(i)
+        pb.BorderStyle = BorderStyle.FixedSingle
+        pb.Cursor = Cursors.Hand
+        Dim capCb As CheckBox = cb
+        AddHandler pb.Click, Sub(s, e) capCb.Checked = Not capCb.Checked
+        tip.SetToolTip(pb, names(i) & vbCrLf & infos(i))
+        card.Controls.Add(pb)
+
+        flow.Controls.Add(card)
+    Next
+
+    Dim btnAll As New System.Windows.Forms.Button()
+    btnAll.Text = "Select All"
+    btnAll.Location = New System.Drawing.Point(10, 10)
+    btnAll.Size = New System.Drawing.Size(110, 30)
+
+    Dim btnNone As New System.Windows.Forms.Button()
+    btnNone.Text = "Deselect All"
+    btnNone.Location = New System.Drawing.Point(130, 10)
+    btnNone.Size = New System.Drawing.Size(110, 30)
+
+    Dim btnDel As New System.Windows.Forms.Button()
+    btnDel.Text = "Delete Selected Sheets"
+    btnDel.Location = New System.Drawing.Point(250, 10)
+    btnDel.Size = New System.Drawing.Size(150, 30)
+    btnDel.BackColor = System.Drawing.Color.IndianRed
+    btnDel.ForeColor = System.Drawing.Color.White
+
+    Dim btnCancel As New System.Windows.Forms.Button()
+    btnCancel.Text = "Close"
+    btnCancel.Location = New System.Drawing.Point(410, 10)
+    btnCancel.Size = New System.Drawing.Size(90, 30)
+
+    bottom.Controls.Add(btnAll)
+    bottom.Controls.Add(btnNone)
+    bottom.Controls.Add(btnDel)
+    bottom.Controls.Add(btnCancel)
+
+    AddHandler btnAll.Click, Sub(s, e)
+                                 For Each c As CheckBox In checks
+                                     c.Checked = True
+                                 Next
+                             End Sub
+    AddHandler btnNone.Click, Sub(s, e)
+                                  For Each c As CheckBox In checks
+                                      c.Checked = False
+                                  Next
+                              End Sub
+    AddHandler btnCancel.Click, Sub(s, e) frm.DialogResult = DialogResult.Cancel
+    AddHandler btnDel.Click, Sub(s, e)
+                                 Dim n As Integer = 0
+                                 For Each c As CheckBox In checks
+                                     If c.Checked Then n += 1
+                                 Next
+                                 If n = 0 Then
+                                     MessageBox.Show("No sheets selected.")
+                                     Return
+                                 End If
+                                 If MessageBox.Show("Delete " & n & " selected sheet(s)?", "Confirm", _
+                                     MessageBoxButtons.YesNo, MessageBoxIcon.Warning) = DialogResult.Yes Then
+                                     frm.DialogResult = DialogResult.OK
+                                 End If
+                             End Sub
+
+    ' ===== 3. Show dialog & delete =====
+    If frm.ShowDialog() = DialogResult.OK Then
+        Dim delNames As New List(Of String)
+        For Each c As CheckBox In checks
+            If c.Checked Then delNames.Add(CStr(c.Tag))
+        Next
+
+        Dim deleted As Integer = 0
+        For Each nm As String In delNames
+            If dDoc.Sheets.Count <= 1 Then Exit For   ' Inventor requires at least 1 sheet to remain
+            Try
+                Dim target As Sheet = Nothing
+                For Each sh As Sheet In dDoc.Sheets
+                    If sh.Name = nm Then
+                        target = sh
+                        Exit For
+                    End If
+                Next
+                If target IsNot Nothing Then
+                    ' If it's the active sheet, switch to another sheet first
+                    If dDoc.ActiveSheet Is target Then
+                        For Each other As Sheet In dDoc.Sheets
+                            If Not other Is target Then
+                                other.Activate()
+                                Exit For
+                            End If
+                        Next
+                    End If
+                    target.Delete()
+                    deleted += 1
+                End If
+            Catch ex As Exception
+                MessageBox.Show("Cannot delete sheet '" & nm & "': " & ex.Message)
+            End Try
+        Next
+        MessageBox.Show("Deleted " & deleted & " sheet(s).")
+    End If
+End Sub
